@@ -2,11 +2,22 @@ import streamlit as st
 import psycopg2
 import pandas as pd
 import plotly.graph_objects as go
+import streamlit.components.v1 as components
 import urllib.parse
 import re
 
 # Page Configuration
 st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
+
+# Check if a captured time was sent back from the native player
+query_params = st.query_params
+if "captured_scrub_time" in query_params:
+    try:
+        st.session_state["scrub_time"] = float(query_params["captured_scrub_time"])
+        st.query_params.clear()
+        st.rerun()
+    except ValueError:
+        pass
 
 
 # -------------------------------------------------------------
@@ -84,7 +95,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER (Paused by Default, 1s Before / 30s After)
+# INTERACTIVE YOUTUBE API PLAYER WRAPPER
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -93,19 +104,92 @@ def extract_youtube_id(url):
     return match.group(1) if match else None
 
 
-def render_youtube_window(url, current_target_sec):
+def render_interactive_youtube_player(url, current_target_sec):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
         return
 
-    # 1s before the selected scrubber/wave time, 30s after
     start_sec = max(0, int(current_target_sec - 1))
-    end_sec = int(current_target_sec + 30)
 
-    # autoplay=0 keeps it paused by default
-    embed_url = f"https://www.youtube.com/embed/{yt_id}?start={start_sec}&end={end_sec}&autoplay=0&rel=0"
-    st.components.v1.iframe(embed_url, height=400, scrolling=False)
+    youtube_html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <style>
+            body {{ font-family: sans-serif; margin: 0; background: transparent; color: white; text-align: center; }}
+            #player-container {{ position: relative; width: 100%; max-width: 800px; margin: 0 auto; }}
+            #controls {{ margin-top: 12px; display: flex; justify-content: center; gap: 10px; }}
+            button {{
+                background-color: #ff4b4b; color: white; border: none; padding: 12px 20px;
+                font-size: 15px; font-weight: bold; border-radius: 8px; cursor: pointer;
+                box-shadow: 0 4px 6px rgba(0,0,0,0.3); transition: background 0.2s;
+            }}
+            button:hover {{ background-color: #ff2121; }}
+            #time-display {{ font-size: 14px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
+        </style>
+    </head>
+    <body>
+        <div id="player-container">
+            <div id="time-display">Live Player Time: --:--</div>
+            <div id="youtube-player"></div>
+            <div id="controls">
+                <button onclick="captureTime()">📍 Capture This Exact Video Time</button>
+            </div>
+        </div>
+
+        <script>
+            var player;
+            var initialStart = {start_sec};
+
+            var tag = document.createElement('script');
+            tag.src = "https://www.youtube.com/iframe_api";
+            var firstScriptTag = document.getElementsByTagName('script')[0];
+            firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+
+            function onYouTubeIframeAPIReady() {{
+                player = new YT.Player('youtube-player', {{
+                    height: '380',
+                    width: '100%',
+                    videoId: '{yt_id}',
+                    playerVars: {{
+                        'start': initialStart,
+                        'autoplay': 0,
+                        'rel': 0
+                    }},
+                    events: {{
+                        'onReady': onPlayerReady
+                    }}
+                }});
+            }}
+
+            function onPlayerReady(event) {{
+                setInterval(updateTimerDisplay, 300);
+            }}
+
+            function updateTimerDisplay() {{
+                if (player && player.getCurrentTime) {{
+                    var t = player.getCurrentTime();
+                    var m = Math.floor(t / 60);
+                    var s = Math.floor(t % 60);
+                    document.getElementById('time-display').innerText = 
+                        "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + " (" + t.toFixed(1) + "s)";
+                }}
+            }}
+
+            function captureTime() {{
+                if (player && player.getCurrentTime) {{
+                    var currentTime = player.getCurrentTime();
+                    const url = new URL(window.parent.location.href);
+                    url.searchParams.set('captured_scrub_time', currentTime);
+                    window.parent.location.href = url.href;
+                }}
+            }}
+        </script>
+    </body>
+    </html>
+    """
+    components.html(youtube_html, height=470, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -225,7 +309,7 @@ st.sidebar.divider()
 view_mode = st.sidebar.radio("App Mode", ["🎯 Notational Tagger", "📊 Audit Log & Export"])
 
 # -------------------------------------------------------------
-# MODE 1: NOTATIONAL TAGGER (STREAMLINED WORKFLOW)
+# MODE 1: NOTATIONAL TAGGER (INTEGRATED YOUTUBE API)
 # -------------------------------------------------------------
 if view_mode == "🎯 Notational Tagger":
     if not selected_wave_id:
@@ -266,29 +350,14 @@ if view_mode == "🎯 Notational Tagger":
         WHERE w.wave_id = %s;
     """, (int(selected_wave_id),))
 
-    # Layout Split: Left = Video + Direct Tagging | Right = Tag Editor & List
+    # Layout Split: Left = Interactive Video Player | Right = Tag Editor & List
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
     with col_vid:
-        st.subheader("📺 Video Playback Window")
+        st.subheader("📺 Interactive Video Player")
 
-        # Renders YouTube window paused by default
-        render_youtube_window(video_url, st.session_state["scrub_time"])
-
-        # --- STREAMLINED ACTION BAR DIRECTLY UNDER VIDEO ---
-        st.markdown("### ⚡ Quick Tag & Time Controls")
-
-        # Action Button: Tag Manoeuvre at exact active scrub time
-        if st.button(f"➕ Tag Manoeuvre at Current Time ({format_mmss(st.session_state['scrub_time'])})",
-                     use_container_width=True, type="primary"):
-            new_tag_id = execute_commit("""
-                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
-                VALUES (%s, %s, NOW(), FALSE)
-                RETURNING tag_id;
-            """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
-            st.session_state["selected_tag_id"] = str(new_tag_id)
-            st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
-            st.rerun()
+        # Renders the YouTube IFrame API player wrapper
+        render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
 
         with st.expander("⚙️ Edit Wave Video URL / Official Timestamp"):
             with st.form("update_wave_video"):
@@ -303,11 +372,10 @@ if view_mode == "🎯 Notational Tagger":
                     st.rerun()
 
         # ---------------------------------------------------------
-        # TIMELINE & TIME SELECTOR
+        # TIMELINE VISUALIZER & QUICK JUMP
         # ---------------------------------------------------------
-        st.subheader("⏱️ Video Timeline & Timestamp Selector")
+        st.subheader("⏱️ Wave Timeline & WSL Markers")
 
-        # Quick Jump Buttons for WSL Official Markers
         if not wsl_markers_df.empty:
             st.markdown("**Jump Video to Official WSL Markers:**")
             marker_cols = st.columns(min(len(wsl_markers_df), 4))
@@ -319,32 +387,8 @@ if view_mode == "🎯 Notational Tagger":
                         st.session_state["scrub_time"] = float(r["marker_timestamp_sec"])
                         st.rerun()
 
-        # Clip Window: 1s before, 30s after wave timestamp
         clip_start = max(0.0, wave_ts - 1.0)
         clip_end = wave_ts + 30.0
-
-        # Build clean MM:SS options list spaced by 0.5 seconds
-        time_options = []
-        curr = clip_start
-        while curr <= clip_end:
-            time_options.append(round(curr, 1))
-            curr += 0.5
-
-        current_scrub = float(st.session_state["scrub_time"])
-        current_scrub = max(clip_start, min(clip_end, current_scrub))
-        closest_sec = min(time_options, key=lambda x: abs(x - current_scrub))
-
-        selected_time_sec = st.selectbox(
-            "Choose exact video timestamp (MM:SS):",
-            options=time_options,
-            index=time_options.index(closest_sec) if closest_sec in time_options else 0,
-            format_func=lambda sec: f"{format_mmss(sec)} ({sec:.1f}s)",
-            key="timeline_time_select"
-        )
-
-        if selected_time_sec != st.session_state["scrub_time"]:
-            st.session_state["scrub_time"] = float(selected_time_sec)
-            st.rerun()
 
         # Plotly Visual Timeline
         fig = go.Figure()
@@ -402,7 +446,7 @@ if view_mode == "🎯 Notational Tagger":
             ))
 
         fig.update_layout(
-            height=150,
+            height=140,
             margin=dict(l=20, r=20, t=30, b=30),
             xaxis=dict(
                 title="Video Time (Seconds)",
@@ -416,6 +460,18 @@ if view_mode == "🎯 Notational Tagger":
         )
         st.plotly_chart(fig, use_container_width=True)
 
+        # Action Button to commit the captured scrub time as a new tag
+        if st.button(f"➕ Create Manoeuvre Tag at Captured Time ({format_mmss(st.session_state['scrub_time'])})",
+                     use_container_width=True, type="primary"):
+            new_tag_id = execute_commit("""
+                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
+                VALUES (%s, %s, NOW(), FALSE)
+                RETURNING tag_id;
+            """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
+            st.session_state["selected_tag_id"] = str(new_tag_id)
+            st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
+            st.rerun()
+
     # ---------------------------------------------------------
     # RIGHT COLUMN: TAG LIST & MANOEUVRE ATTRIBUTE EDITOR
     # ---------------------------------------------------------
@@ -424,7 +480,7 @@ if view_mode == "🎯 Notational Tagger":
 
         if tags_df.empty:
             st.info(
-                "No manoeuvres tagged yet. Queue your desired timestamp using the dropdown or video player, then click 'Tag Manoeuvre at Current Time'.")
+                "No manoeuvres tagged yet. Play the video, pause at a manoeuvre, click 'Capture This Exact Video Time', and then click 'Create Manoeuvre Tag'.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
@@ -440,7 +496,7 @@ if view_mode == "🎯 Notational Tagger":
                 default_idx = tag_options.index(st.session_state["selected_tag_id"])
 
             active_tag_id = st.selectbox(
-                "Select a Tagged Moment to Edit or Jump Video:",
+                "Select a Tagged Moment to Edit:",
                 options=tag_options,
                 format_func=lambda x: tag_labels[x],
                 index=default_idx
@@ -449,7 +505,7 @@ if view_mode == "🎯 Notational Tagger":
 
             active_row = tags_df[tags_df["tag_id"].astype(str) == active_tag_id].iloc[0]
 
-            if st.button(f"▶️ Jump Video to Tag ({format_mmss(active_row['tagged_at_sec'])})"):
+            if st.button(f"▶️ Jump Player to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"):
                 st.session_state["scrub_time"] = float(active_row["tagged_at_sec"])
                 st.rerun()
 
