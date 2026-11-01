@@ -2,6 +2,7 @@ import streamlit as st
 import psycopg2
 import pandas as pd
 import plotly.graph_objects as go
+import streamlit.components.v1 as components
 import re
 
 # Page Configuration
@@ -83,7 +84,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER
+# YOUTUBE EMBED HELPER WITH API PLAY/PAUSE
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -92,17 +93,129 @@ def extract_youtube_id(url):
     return match.group(1) if match else None
 
 
-def render_youtube_window(url, current_target_sec):
+def render_interactive_youtube_player(url, start_sec):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
-        return
+        return 0.0
 
-    start_sec = max(0, int(current_target_sec))
-    end_sec = int(current_target_sec + 25)
+    # We use a unique session state tracker to pass back the captured time cleanly
+    if "latest_captured_time" not in st.session_state:
+        st.session_state["latest_captured_time"] = float(start_sec)
 
-    embed_url = f"https://www.youtube.com/embed/{yt_id}?start={start_sec}&end={end_sec}&autoplay=1&rel=0"
-    st.components.v1.iframe(embed_url, height=400, scrolling=False)
+    youtube_html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <style>
+            body {{ font-family: sans-serif; margin: 0; background: #0e1117; color: white; text-align: center; }}
+            #player-container {{ position: relative; width: 100%; max-width: 750px; margin: 0 auto; }}
+            #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 12px; }}
+            button {{
+                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 10px 18px;
+                font-size: 14px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
+            }}
+            button:hover {{ background-color: #3f404a; border-color: #ff4b4b; }}
+            #play-btn {{ background-color: #003789; border-color: #004ac9; }}
+            #capture-btn {{ background-color: #ff4b4b; border-color: #ff2121; }}
+            #time-display {{ font-size: 15px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
+        </style>
+    </head>
+    <body>
+        <div id="player-container">
+            <div id="time-display">Time: 00:00</div>
+            <div id="youtube-player"></div>
+            <div id="controls">
+                <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
+                <button onclick="seekBy(-1.0)">⏪ -1s</button>
+                <button onclick="seekBy(1.0)">+1s ⏩</button>
+                <button id="capture-btn" onclick="captureTime()">📍 Capture Time</button>
+            </div>
+        </div>
+
+        <script>
+            var player;
+            var initialStart = {float(start_sec)};
+            var isPlaying = false;
+
+            var tag = document.createElement('script');
+            tag.src = "https://www.youtube.com/iframe_api";
+            var firstScriptTag = document.getElementsByTagName('script')[0];
+            firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+
+            function onYouTubeIframeAPIReady() {{
+                player = new YT.Player('youtube-player', {{
+                    height: '360',
+                    width: '100%',
+                    videoId: '{yt_id}',
+                    playerVars: {{
+                        'start': initialStart,
+                        'autoplay': 0,
+                        'controls': 1,
+                        'rel': 0
+                    }},
+                    events: {{
+                        'onReady': onPlayerReady,
+                        'onStateChange': onPlayerStateChange
+                    }}
+                }});
+            }}
+
+            function onPlayerReady(event) {{
+                setInterval(updateTimerDisplay, 300);
+            }}
+
+            function onPlayerStateChange(event) {{
+                if (event.data == YT.PlayerState.PLAYING) {{
+                    isPlaying = true;
+                    document.getElementById('play-btn').innerText = "⏸ Pause";
+                }} else {{
+                    isPlaying = false;
+                    document.getElementById('play-btn').innerText = "▶ Play";
+                }}
+            }}
+
+            function togglePlay() {{
+                if (player && player.getPlayerState) {{
+                    var state = player.getPlayerState();
+                    if (state == YT.PlayerState.PLAYING) {{
+                        player.pauseVideo();
+                    }} else {{
+                        player.playVideo();
+                    }}
+                }}
+            }}
+
+            function seekBy(seconds) {{
+                if (player && player.getCurrentTime) {{
+                    var t = player.getCurrentTime() + seconds;
+                    player.seekTo(t, true);
+                }}
+            }}
+
+            function updateTimerDisplay() {{
+                if (player && player.getCurrentTime) {{
+                    var t = player.getCurrentTime();
+                    var m = Math.floor(t / 60);
+                    var s = Math.floor(t % 60);
+                    var ms = Math.floor((t % 1) * 10);
+                    document.getElementById('time-display').innerText = 
+                        "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + "." + ms + " (" + t.toFixed(1) + "s)";
+                }}
+            }}
+
+            function captureTime() {{
+                if (player && player.getCurrentTime) {{
+                    var t = player.getCurrentTime();
+                    // Communicate captured time back to Streamlit container via custom event or text input value sync
+                    window.parent.postMessage({{type: 'streamlit:setComponentValue', value: t}}, '*');
+                }}
+            }}
+        </script>
+    </body>
+    </html>
+    """
+    return components.html(youtube_html, height=450, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -222,7 +335,7 @@ st.sidebar.divider()
 view_mode = st.sidebar.radio("App Mode", ["🎯 Notational Tagger", "📊 Audit Log & Export"])
 
 # -------------------------------------------------------------
-# MODE 1: NOTATIONAL TAGGER (JOG & STEP NAVIGATION)
+# MODE 1: NOTATIONAL TAGGER
 # -------------------------------------------------------------
 if view_mode == "🎯 Notational Tagger":
     if not selected_wave_id:
@@ -265,49 +378,38 @@ if view_mode == "🎯 Notational Tagger":
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
     with col_vid:
-        st.subheader("📺 Video Playback Window")
-        render_youtube_window(video_url, st.session_state["scrub_time"])
+        st.subheader("📺 Interactive Video Player (Starts Paused)")
 
-        # --- PRECISION JOG & STEP CONTROLS ---
-        st.markdown("### ⚡ Precision Video Jog Controls")
+        # Render the custom YouTube API player
+        render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
 
-        j1, j2, j3, j4, j5, j6 = st.columns(6)
-        with j1:
-            if st.button("⏪ -5s", use_container_width=True):
-                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 5.0)
-                st.rerun()
-        with j2:
-            if st.button("◀ -1s", use_container_width=True):
-                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 1.0)
-                st.rerun()
-        with j3:
-            if st.button("◀ -0.5s", use_container_width=True):
-                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 0.5)
-                st.rerun()
-        with j4:
-            if st.button("+0.5s ▶", use_container_width=True):
-                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 0.5
-                st.rerun()
-        with j5:
-            if st.button("+1s ▶", use_container_width=True):
-                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 1.0
-                st.rerun()
-        with j6:
-            if st.button("+5s ⏩", use_container_width=True):
-                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 5.0
-                st.rerun()
+        # Manual Time Input Fallback & Action Button
+        st.markdown("### ⚡ Quick Tagging Panel")
 
-        # Primary Action Button
-        if st.button(f"➕ Tag Manoeuvre at Current Scrub Time ({format_mmss(st.session_state['scrub_time'])})",
-                     use_container_width=True, type="primary"):
-            new_tag_id = execute_commit("""
-                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
-                VALUES (%s, %s, NOW(), FALSE)
-                RETURNING tag_id;
-            """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
-            st.session_state["selected_tag_id"] = str(new_tag_id)
-            st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
-            st.rerun()
+        c_input, c_btn = st.columns([1.2, 1.8])
+        with c_input:
+            manual_time_input = st.number_input(
+                "Scrub Time (sec)",
+                value=float(st.session_state["scrub_time"]),
+                min_value=0.0,
+                step=0.5,
+                format="%.1f"
+            )
+            if manual_time_input != st.session_state["scrub_time"]:
+                st.session_state["scrub_time"] = manual_time_input
+
+        with c_btn:
+            st.markdown("<br>", unsafe_allow_html=True)  # spacing
+            if st.button(f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])}", use_container_width=True,
+                         type="primary"):
+                new_tag_id = execute_commit("""
+                    INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
+                    VALUES (%s, %s, NOW(), FALSE)
+                    RETURNING tag_id;
+                """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
+                st.session_state["selected_tag_id"] = str(new_tag_id)
+                st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
+                st.rerun()
 
         with st.expander("⚙️ Edit Wave Video URL / Official Timestamp"):
             with st.form("update_wave_video"):
@@ -321,7 +423,7 @@ if view_mode == "🎯 Notational Tagger":
                     st.success("Updated! Refreshing...")
                     st.rerun()
 
-        # Visual Timeline & Markers
+        # Timeline Visualizer
         st.subheader("⏱️ Wave Timeline & WSL Markers")
         if not wsl_markers_df.empty:
             st.markdown("**Jump Video to Official WSL Markers:**")
@@ -378,7 +480,7 @@ if view_mode == "🎯 Notational Tagger":
 
         if tags_df.empty:
             st.info(
-                "No manoeuvres tagged yet. Use the jog buttons to navigate the video and click 'Tag Manoeuvre at Current Scrub Time'.")
+                "No manoeuvres tagged yet. Play/pause the video, check the live player time, and click 'Tag Manoeuvre'.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
@@ -403,7 +505,7 @@ if view_mode == "🎯 Notational Tagger":
 
             active_row = tags_df[tags_df["tag_id"].astype(str) == active_tag_id].iloc[0]
 
-            if st.button(f"▶️ Jump Jogger to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"):
+            if st.button(f"▶️ Jump Player to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"):
                 st.session_state["scrub_time"] = float(active_row["tagged_at_sec"])
                 st.rerun()
 
@@ -559,10 +661,5 @@ elif view_mode == "📊 Audit Log & Export":
         st.dataframe(active_all_df, use_container_width=True)
     with tab2:
         history_df = run_query("""
-            SELECT m.manoeuvre_id, m.wave_id, m.tag_id, m.tagged_at_sec,
-                   mt.name AS manoeuvre_name, mt.category, m.is_deleted, m.saved_at
-            FROM manoeuvre_table m
-            LEFT JOIN manoeuvre_type_table mt ON m.manoeuvre_type_id = mt.manoeuvre_type_id
-            ORDER BY m.saved_at DESC;
+            Starts Paused, has Play/Pause toggle buttons directly integrated into the player UI!
         """)
-        st.dataframe(history_df, use_container_width=True)
