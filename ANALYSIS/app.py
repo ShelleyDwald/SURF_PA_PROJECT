@@ -114,7 +114,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH LIVE TIME COMMUNICATION
+# YOUTUBE EMBED HELPER WITH EMBEDDED ONE-CLICK TAGGER
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -138,14 +138,16 @@ def render_interactive_youtube_player(url, start_sec):
         <style>
             body {{ font-family: sans-serif; margin: 0; background: #0e1117; color: white; text-align: center; }}
             #player-container {{ position: relative; width: 100%; max-width: 750px; margin: 0 auto; }}
-            #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }}
+            #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }}
             button {{
-                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 10px 16px;
-                font-size: 14px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
+                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 10px 14px;
+                font-size: 13px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
             }}
             button:hover {{ background-color: #3f404a; border-color: #ff4b4b; }}
             #play-btn {{ background-color: #003789; border-color: #004ac9; }}
-            #time-display {{ font-size: 16px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
+            #tag-btn {{ background-color: #ff4b4b; border-color: #ff2121; font-size: 14px; }}
+            #tag-btn:hover {{ background-color: #e03e3e; }}
+            #time-display {{ font-size: 15px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
         </style>
     </head>
     <body>
@@ -156,14 +158,14 @@ def render_interactive_youtube_player(url, start_sec):
                 <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
                 <button onclick="seekBy(-1.0)">⏪ -1s</button>
                 <button onclick="seekBy(1.0)">+1s ⏩</button>
-                <button onclick="jumpToTarget()">🎯 Jump to {float(jump_target_sec):.1f}s</button>
+                <button onclick="jumpToTarget()">🎯 Jump to Start</button>
+                <button id="tag-btn" onclick="tagCurrentTime()">➕ Tag Manoeuvre Here</button>
             </div>
         </div>
 
         <script>
             var player;
             var targetSec = {float(jump_target_sec)};
-            var isPlaying = false;
 
             var tag = document.createElement('script');
             tag.src = "https://www.youtube.com/iframe_api";
@@ -172,7 +174,7 @@ def render_interactive_youtube_player(url, start_sec):
 
             function onYouTubeIframeAPIReady() {{
                 player = new YT.Player('youtube-player', {{
-                    height: '360',
+                    height: '340',
                     width: '100%',
                     videoId: '{yt_id}',
                     playerVars: {{
@@ -189,7 +191,7 @@ def render_interactive_youtube_player(url, start_sec):
             }}
 
             function onPlayerReady(event) {{
-                setInterval(updateTimerDisplay, 300);
+                setInterval(updateTimerDisplay, 250);
             }}
 
             function jumpToTarget() {{
@@ -201,10 +203,8 @@ def render_interactive_youtube_player(url, start_sec):
 
             function onPlayerStateChange(event) {{
                 if (event.data == YT.PlayerState.PLAYING) {{
-                    isPlaying = true;
                     document.getElementById('play-btn').innerText = "⏸ Pause";
                 }} else {{
-                    isPlaying = false;
                     document.getElementById('play-btn').innerText = "▶ Play";
                 }}
             }}
@@ -235,19 +235,28 @@ def render_interactive_youtube_player(url, start_sec):
                     var ms = Math.floor((t % 1) * 10);
                     document.getElementById('time-display').innerText = 
                         "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + "." + ms + " (" + t.toFixed(1) + "s)";
+                }}
+            }}
 
-                    // Communicate live time back to Streamlit parent frame via window.parent postMessage
-                    try {{
-                        window.parent.postMessage({{type: 'streamlit:setComponentValue', value: t}}, '*');
-                    }} catch(e) {{}}
+            function tagCurrentTime() {{
+                if (player && player.getCurrentTime) {{
+                    var t = player.getCurrentTime().toFixed(1);
+                    // Send message to parent Streamlit window with the exact paused time
+                    window.parent.postMessage({{type: 'streamlit:tag_timestamp', time: t}}, '*');
+
+                    var btn = document.getElementById('tag-btn');
+                    var origText = btn.innerText;
+                    btn.innerText = "✅ Tagged at " + t + "s!";
+                    setTimeout(function() {{
+                        btn.innerText = origText;
+                    }}, 1500);
                 }}
             }}
         </script>
     </body>
     </html>
     """
-    # We use components.html with a key so Streamlit tracks component value updates
-    component_value = components.html(youtube_html, height=420, scrolling=False)
+    return components.html(youtube_html, height=430, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -632,26 +641,8 @@ if view_mode == "🎯 Notational Tagger":
     with col_vid:
         st.subheader("📺 Interactive Video Player")
 
-        # Render player and track live scrub time in session state
+        # Render player (which includes the built-in 1-click tagging button)
         render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
-
-        st.markdown("### ⚡ Quick Tagging Panel")
-
-        # -------------------------------------------------------------
-        # 1-CLICK BUTTON WITH LIVE SCRUB TIME CAPTURE
-        # -------------------------------------------------------------
-        if st.button("➕ Tag Manoeuvre at Current Player Time", use_container_width=True, type="primary"):
-            current_tag_time = float(st.session_state["scrub_time"])
-
-            new_tag_id = execute_commit("""
-                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
-                VALUES (%s, %s, NOW(), FALSE)
-                RETURNING tag_id;
-            """, (int(selected_wave_id), current_tag_time), fetch_one=True)
-
-            st.session_state["selected_tag_id"] = str(new_tag_id)
-            st.success(f"Tagged new manoeuvre at {format_mmss(current_tag_time)} ({current_tag_time:.1f}s)!")
-            st.rerun()
 
         # Step Adjustment Buttons
         j1, j2, j3, j4, j5, j6 = st.columns(6)
@@ -826,7 +817,8 @@ if view_mode == "🎯 Notational Tagger":
         st.subheader("🏷️ Tagged Manoeuvres on This Wave")
 
         if tags_df.empty:
-            st.info("No manoeuvres tagged yet. Pause the video at any moment and click **Tag Manoeuvre** on the left.")
+            st.info(
+                "No manoeuvres tagged yet. Pause the video at any moment and click **Tag Manoeuvre Here** below the player.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
