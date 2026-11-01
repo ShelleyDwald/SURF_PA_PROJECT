@@ -434,7 +434,7 @@ if view_mode == "🎯 Notational Tagger":
                 "No manoeuvres tagged yet. Select your desired moment from the time selector under the video and click 'Tag Manoeuvre at Current Time'.")
         else:
             tags_df["display_label"] = [
-                f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({row['tagged_at_sec'] - wave_ts:+.1f}s) | "
+                f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
                 f"{row['manoeuvre_name'] or '⚠️ Unassigned'} [{row['completion'] or 'Pending'}]"
                 for i, (_, row) in enumerate(tags_df.iterrows())
             ]
