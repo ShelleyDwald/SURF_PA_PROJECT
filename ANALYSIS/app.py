@@ -61,12 +61,19 @@ def extract_youtube_id(url):
     return match.group(1) if match else None
 
 
-def render_youtube_window(url, start_sec, end_sec):
+def render_youtube_window(url, wave_ts, heat_start_sec=0):
     yt_id = extract_youtube_id(url)
     if not yt_id:
-        st.warning("No valid YouTube URL found for this wave. Add one in the expander below.")
+        st.warning("No valid YouTube URL found for this wave.")
         return
-    embed_url = f"https://www.youtube.com/embed/{yt_id}?start={int(start_sec)}&end={int(end_sec)}&rel=0"
+
+    # If wave_ts is absolute (greater than heat start), use it directly.
+    # Otherwise, offset it by heat_start_sec.
+    target_sec = wave_ts if wave_ts > 600 else (heat_start_sec + wave_ts)
+    start_sec = max(0, int(target_sec - 60))
+    end_sec = int(target_sec + 60)
+
+    embed_url = f"https://www.youtube.com/embed/{yt_id}?start={start_sec}&end={end_sec}&rel=0"
     st.components.v1.iframe(embed_url, height=420, scrolling=False)
 
 
@@ -268,6 +275,29 @@ if view_mode == "🎯 Notational Tagger":
         ORDER BY tagged_at_sec ASC;
     """, (int(selected_wave_id),))
 
+    # Fetch official WSL Heat Analyzer markers for this wave/heat
+    wsl_markers_df = run_query("""
+        SELECT marker_timestamp_sec, surfer_name, marker_type, score, marker_css_class
+        FROM heat_analyzer_marker_table ham
+        JOIN wave_table w ON ham.youtube_id = w.video_url -- or match via heat_id
+        WHERE w.wave_id = %s;
+    """, (int(selected_wave_id),))
+
+    # Plot Official WSL Heat Analyzer Markers on the timeline
+    if not wsl_markers_df.empty:
+        fig.add_trace(go.Scatter(
+            x=wsl_markers_df["marker_timestamp_sec"],
+            y=[0] * len(wsl_markers_df),
+            mode="markers",
+            marker=dict(size=12, color="#9b59b6", symbol="square", line=dict(width=1, color="#FFFFFF")),
+            hovertext=[
+                f"WSL {r['marker_type']}: {r['surfer_name']} ({r['score']} pts) @ {r['marker_timestamp_sec']}s"
+                for _, r in wsl_markers_df.iterrows()
+            ],
+            hoverinfo="text",
+            name="WSL Heat Analyzer Markers"
+        ))
+
     # Main Split Layout: Left = Video + Timeline | Right = Tag List + Details Editor
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
@@ -312,6 +342,21 @@ if view_mode == "🎯 Notational Tagger":
             annotation_position="top left"
         )
 
+        # ---> PLOT OFFICIAL WSL HEAT ANALYZER MARKERS HERE <---
+        if not wsl_markers_df.empty:
+            fig.add_trace(go.Scatter(
+                x=wsl_markers_df["marker_timestamp_sec"],
+                y=[0] * len(wsl_markers_df),
+                mode="markers",
+                marker=dict(size=12, color="#9b59b6", symbol="square", line=dict(width=1, color="#FFFFFF")),
+                hovertext=[
+                    f"WSL {r['marker_type']}: {r['surfer_name']} ({r['score']} pts) @ {r['marker_timestamp_sec']}s"
+                    for _, r in wsl_markers_df.iterrows()
+                ],
+                hoverinfo="text",
+                name="WSL Heat Analyzer Markers"
+            ))
+
         # Plot Tagged Manoeuvres on the timeline
         if not tags_df.empty:
             colors = [
@@ -327,7 +372,7 @@ if view_mode == "🎯 Notational Tagger":
                 y=[0] * len(tags_df),
                 mode="markers+text",
                 marker=dict(size=16, color=colors, symbol="diamond", line=dict(width=2, color="#FFFFFF")),
-                text=[f"#{i+1}" for i in range(len(tags_df))],
+                text=[f"#{i + 1}" for i in range(len(tags_df))],
                 textposition="top center",
                 hovertext=labels,
                 hoverinfo="text",
