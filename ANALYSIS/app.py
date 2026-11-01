@@ -5,6 +5,38 @@ import plotly.graph_objects as go
 import streamlit.components.v1 as components
 import re
 
+
+# -------------------------------------------------------------
+# PASSWORD PROTECTION GATE
+# -------------------------------------------------------------
+def check_password():
+    """Returns `True` if the user entered the correct password."""
+    def password_entered():
+        if st.session_state["password"] == st.secrets["app_password"]:
+            st.session_state["password_correct"] = True
+            del st.session_state["password"]  # Clear password from session state
+        else:
+            st.session_state["password_correct"] = False
+
+    if "password_correct" not in st.session_state:
+        # First run: Show input for password
+        st.subheader("🔒 Restricted Access")
+        st.text_input("Please enter the app password:", type="password", on_change=password_entered, key="password")
+        return False
+    elif not st.session_state["password_correct"]:
+        # Incorrect password entered
+        st.subheader("🔒 Restricted Access")
+        st.text_input("Please enter the app password:", type="password", on_change=password_entered, key="password")
+        st.error("😕 Password incorrect. Please try again.")
+        return False
+    else:
+        # Correct password
+        return True
+
+# Stop execution here if not authenticated
+if not check_password():
+    st.stop()
+
 # Page Configuration
 st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
 
