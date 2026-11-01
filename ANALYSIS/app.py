@@ -402,4 +402,245 @@ if view_mode == "🎯 Notational Tagger":
         st.plotly_chart(fig, use_container_width=True)
 
         # Action Button: Tag Manoeuvre at current scrub time
-        if st.button(f"➕ Tag
+        if st.button(f"➕ Tag Manoeuvre at Current Time ({format_mmss(st.session_state['scrub_time'])})",
+                     use_container_width=True, type="primary"):
+            new_tag_id = execute_commit("""
+                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
+                VALUES (%s, %s, NOW(), FALSE)
+                RETURNING tag_id;
+            """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
+            st.session_state["selected_tag_id"] = str(new_tag_id)
+            st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
+            st.rerun()
+
+    # ---------------------------------------------------------
+    # RIGHT COLUMN: TAG LIST & MANOEUVRE ATTRIBUTE EDITOR
+    # ---------------------------------------------------------
+    with col_editor:
+        st.subheader("🏷️ Tagged Manoeuvres on This Wave")
+
+        if tags_df.empty:
+            st.info(
+                "No manoeuvres tagged yet. Adjust the timeline slider under the video to your desired moment and click 'Tag Manoeuvre at Current Time'.")
+        else:
+            tags_df["display_label"] = [
+                f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({row['tagged_at_sec'] - wave_ts:+.1f}s) | "
+                f"{row['manoeuvre_name'] or '⚠️ Unassigned'} [{row['completion'] or 'Pending'}]"
+                for i, (_, row) in enumerate(tags_df.iterrows())
+            ]
+
+            tag_options = list(tags_df["tag_id"].astype(str))
+            tag_labels = dict(zip(tag_options, tags_df["display_label"]))
+
+            default_idx = 0
+            if "selected_tag_id" in st.session_state and st.session_state["selected_tag_id"] in tag_options:
+                default_idx = tag_options.index(st.session_state["selected_tag_id"])
+
+            active_tag_id = st.selectbox(
+                "Select a Tagged Moment to Edit or Jump Video:",
+                options=tag_options,
+                format_func=lambda x: tag_labels[x],
+                index=default_idx
+            )
+            st.session_state["selected_tag_id"] = active_tag_id
+
+            active_row = tags_df[tags_df["tag_id"].astype(str) == active_tag_id].iloc[0]
+
+            if st.button(f"▶️ Jump Video to Tag ({format_mmss(active_row['tagged_at_sec'])})"):
+                st.session_state["scrub_time"] = float(active_row["tagged_at_sec"])
+                st.rerun()
+
+            st.caption(
+                f"**Tag UUID:** `{active_tag_id}`  |  **Saved At:** `{active_row['saved_at'].strftime('%H:%M:%S')}`")
+
+            m_types_df = run_query(
+                "SELECT manoeuvre_type_id, name, category FROM manoeuvre_type_table ORDER BY category, name;")
+            m_types_df["label"] = m_types_df["name"] + " (" + m_types_df["category"] + ")"
+
+            type_options = ["➕ Add New Manoeuvre Type..."] + list(m_types_df["label"])
+
+            current_type_idx = 0
+            if pd.notna(active_row["manoeuvre_type_id"]):
+                matched = m_types_df[m_types_df["manoeuvre_type_id"] == active_row["manoeuvre_type_id"]]
+                if not matched.empty:
+                    lbl = matched.iloc[0]["label"]
+                    if lbl in type_options:
+                        current_type_idx = type_options.index(lbl)
+            elif len(type_options) > 1:
+                current_type_idx = 1
+
+            st.markdown("#### Manoeuvre Classification & Details")
+            selected_type_label = st.selectbox("Manoeuvre Type", options=type_options, index=current_type_idx)
+
+            new_type_name = None
+            new_type_category = None
+            selected_category = None
+            selected_m_type_id = None
+
+            if selected_type_label == "➕ Add New Manoeuvre Type...":
+                st.info("Define the new manoeuvre type below:")
+                nt_col1, nt_col2 = st.columns(2)
+                with nt_col1:
+                    new_type_name = st.text_input("New Manoeuvre Name")
+                with nt_col2:
+                    new_type_category = st.selectbox("Category", ["air", "turn", "tube", "fin-throw", "other"])
+                selected_category = new_type_category
+            else:
+                matched_row = m_types_df[m_types_df["label"] == selected_type_label].iloc[0]
+                selected_m_type_id = int(matched_row["manoeuvre_type_id"])
+                selected_category = matched_row["category"].lower()
+
+            with st.form("manoeuvre_annotation_form"):
+                edited_time_sec = st.number_input(
+                    "Tagged Video Timestamp (sec)",
+                    min_value=float(clip_start),
+                    max_value=float(clip_end),
+                    value=float(active_row["tagged_at_sec"]),
+                    step=0.1
+                )
+                st.caption(f"Equivalent Time: **{format_mmss(edited_time_sec)}**")
+
+                c1, c2 = st.columns(2)
+                comp_opts = ["", "complete", "incomplete"]
+                loc_opts = ["", "pocket", "lip", "shoulder", "close-out"]
+
+                with c1:
+                    completion = st.selectbox(
+                        "Completion",
+                        options=comp_opts,
+                        index=comp_opts.index(active_row["completion"]) if active_row["completion"] in comp_opts else 0
+                    )
+                with c2:
+                    location = st.selectbox(
+                        "Wave Location",
+                        options=loc_opts,
+                        index=loc_opts.index(active_row["location"]) if active_row["location"] in loc_opts else 0
+                    )
+
+                grab_opts = ["", "no grab", "frontside/indy", "slob", "lien", "mute", "stale"]
+                land_opts = ["", "lip", "whitewash", "mid-face", "flats"]
+                barrel_opts = ["", "clean", "chandelier", "through the lip"]
+
+                aerial_grab = None
+                aerial_landing = None
+                barrel_exit = None
+
+                if selected_category == "air":
+                    st.markdown("##### ✈️ Aerial Specifics")
+                    ac1, ac2 = st.columns(2)
+                    with ac1:
+                        aerial_grab = st.selectbox(
+                            "Aerial Grab",
+                            options=grab_opts,
+                            index=grab_opts.index(active_row["aerial_grab"]) if active_row[
+                                                                                    "aerial_grab"] in grab_opts else 0
+                        )
+                    with ac2:
+                        aerial_landing = st.selectbox(
+                            "Aerial Landing",
+                            options=land_opts,
+                            index=landing_opts_idx if 'landing_opts_idx' in locals() else 0  # fallback safe
+                        )
+                elif selected_category in ["tube", "barrel"]:
+                    st.markdown("##### 🌊 Barrel Specifics")
+                    barrel_exit = st.selectbox(
+                        "Barrel Exit",
+                        options=barrel_opts,
+                        index=barrel_opts.index(active_row["barrel_exit"]) if active_row[
+                                                                                  "barrel_exit"] in barrel_opts else 0
+                    )
+
+                btn_save, btn_delete = st.columns([2, 1])
+                with btn_save:
+                    save_clicked = st.form_submit_button("💾 Save Manoeuvre Version", type="primary",
+                                                         use_container_width=True)
+                with btn_delete:
+                    delete_clicked = st.form_submit_button("🗑️ Delete Tag", use_container_width=True)
+
+                if save_clicked:
+                    if selected_type_label == "➕ Add New Manoeuvre Type...":
+                        if not new_type_name or not new_type_name.strip():
+                            st.error("Please enter a name for the new manoeuvre type.")
+                            st.stop()
+                        selected_m_type_id = execute_commit(
+                            "INSERT INTO manoeuvre_type_table (name, category) VALUES (%s, %s) RETURNING manoeuvre_type_id;",
+                            (new_type_name.strip(), new_type_category),
+                            fetch_one=True
+                        )
+
+                    execute_commit("""
+                        INSERT INTO manoeuvre_table (
+                            wave_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
+                            completion, location, aerial_grab, aerial_landing, barrel_exit, 
+                            saved_at, is_deleted
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), FALSE);
+                    """, (
+                        int(selected_wave_id),
+                        active_tag_id,
+                        float(edited_time_sec),
+                        selected_m_type_id,
+                        completion or None,
+                        location or None,
+                        aerial_grab or None,
+                        aerial_landing or None,
+                        barrel_exit or None
+                    ))
+                    st.success("Saved new timestamped row to manoeuvre_table!")
+                    st.rerun()
+
+                if delete_clicked:
+                    execute_commit("""
+                        INSERT INTO manoeuvre_table (
+                            wave_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
+                            completion, location, aerial_grab, aerial_landing, barrel_exit, 
+                            saved_at, is_deleted
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE);
+                    """, (
+                        int(selected_wave_id),
+                        active_tag_id,
+                        float(active_row["tagged_at_sec"]),
+                        int(active_row["manoeuvre_type_id"]) if pd.notna(active_row["manoeuvre_type_id"]) else None,
+                        active_row["completion"],
+                        active_row["location"],
+                        active_row["aerial_grab"],
+                        active_row["aerial_landing"],
+                        active_row["barrel_exit"]
+                    ))
+                    st.warning("Tag removed from active wave timeline.")
+                    st.rerun()
+
+
+# -------------------------------------------------------------
+# MODE 2: AUDIT LOG & ANALYTICS VIEW
+# -------------------------------------------------------------
+elif view_mode == "📊 Audit Log & Export":
+    st.subheader("Active Manoeuvres vs. Full Save History")
+    tab1, tab2 = st.tabs(["✅ Active Manoeuvres", "📜 Full Audit Log"])
+    with tab1:
+        active_all_df = run_query("""
+            SELECT c.competition_name, r.round_name, h.heat_number,
+                   s.first_name || ' ' || s.last_name AS surfer,
+                   w.wave_id, w.wave_number, w.score AS wave_score,
+                   v.tag_id, v.tagged_at_sec, v.manoeuvre_name, v.manoeuvre_category,
+                   v.completion, v.location, v.saved_at
+            FROM vw_active_wave_manoeuvres v
+            JOIN wave_table w ON v.wave_id = w.wave_id
+            JOIN heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
+            JOIN surfer_table s ON hs.surfer_id = s.surfer_id
+            JOIN heat_table h ON hs.heat_id = h.heat_id
+            JOIN round_table r ON h.round_id = r.round_id
+            JOIN competition_table c ON r.competition_id = c.competition_id
+            ORDER BY v.saved_at DESC;
+        """)
+        st.dataframe(active_all_df, use_container_width=True)
+    with tab2:
+        history_df = run_query("""
+            SELECT m.manoeuvre_id, m.wave_id, m.tag_id, m.tagged_at_sec,
+                   mt.name AS manoeuvre_name, mt.category, m.is_deleted, m.saved_at
+            FROM manoeuvre_table m
+            LEFT JOIN manoeuvre_type_table mt ON m.manoeuvre_type_id = mt.manoeuvre_type_id
+            ORDER BY m.saved_at DESC;
+        """)
+        st.dataframe(history_df, use_container_width=True)
