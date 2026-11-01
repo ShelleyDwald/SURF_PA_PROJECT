@@ -99,6 +99,9 @@ def render_interactive_youtube_player(url, start_sec):
         st.warning("No valid YouTube URL found for this wave.")
         return
 
+    # 1 second before the target timestamp (clamped at 0)
+    jump_target_sec = max(0.0, float(start_sec) - 1.0)
+
     youtube_html = f"""
     <!DOCTYPE html>
     <html>
@@ -126,13 +129,13 @@ def render_interactive_youtube_player(url, start_sec):
                 <button onclick="seekBy(-1.0)">⏪ -1s</button>
                 <button onclick="seekBy(1.0)">+1s ⏩</button>
                 <button id="capture-btn" onclick="captureTimeToClipboard()">📍 Copy Current Time</button>
-                <button onclick="jumpToTarget()">🎯 Jump to {float(start_sec):.1f}s</button>
+                <button onclick="jumpToTarget()">🎯 Jump to {float(jump_target_sec):.1f}s</button>
             </div>
         </div>
 
         <script>
             var player;
-            var targetSec = {float(start_sec)};
+            var targetSec = {float(jump_target_sec)};
             var isPlaying = false;
 
             var tag = document.createElement('script');
