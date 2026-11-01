@@ -83,10 +83,10 @@ def render_youtube_window(url, wave_ts, heat_start_sec=0):
         st.warning("No valid YouTube URL found for this wave.")
         return
 
-    # If wave_ts is absolute (greater than heat start), use it directly.
-    # Otherwise, offset it by heat_start_sec.
     target_sec = wave_ts if wave_ts > 600 else (heat_start_sec + wave_ts)
-    start_sec = max(0, int(target_sec - 60))
+
+    # CHANGED HERE: 10 seconds before (-10) and 1 minute after (+60)
+    start_sec = max(0, int(target_sec - 10))
     end_sec = int(target_sec + 60)
 
     embed_url = f"https://www.youtube.com/embed/{yt_id}?start={start_sec}&end={end_sec}&rel=0"
@@ -266,10 +266,14 @@ if view_mode == "🎯 Notational Tagger":
         st.info("👈 Select a Competition, Round, Heat, Surfer, and Wave from the left sidebar (or click 'Seed Mock Wave' in the sidebar to test).")
         st.stop()
 
-    # Calculate +/- 60s Clip Window
+
+    # Calculate Clip Window: 10s before, 60s after wave timestamp
     wave_ts = float(current_wave["wave_timestamp_sec"]) if pd.notna(current_wave["wave_timestamp_sec"]) else 60.0
-    clip_start = max(0.0, wave_ts - 60.0)
+    clip_start = max(0.0, wave_ts - 10.0)
     clip_end = wave_ts + 60.0
+    # wave_ts = float(current_wave["wave_timestamp_sec"]) if pd.notna(current_wave["wave_timestamp_sec"]) else 60.0
+    # clip_start = max(0.0, wave_ts - 60.0)
+    # clip_end = wave_ts + 60.0
     video_url = current_wave["video_url"] if pd.notna(current_wave["video_url"]) else ""
 
     # Header Metrics Bar
