@@ -84,7 +84,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH CLIPBOARD COPY
+# YOUTUBE EMBED HELPER WITH SMOOTH SEEK & CLIPBOARD COPY
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -93,7 +93,7 @@ def extract_youtube_id(url):
     return match.group(1) if match else None
 
 
-def render_interactive_youtube_player(url, start_sec):
+def render_interactive_youtube_player(url, start_sec, reload_key):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
@@ -226,7 +226,7 @@ def render_interactive_youtube_player(url, start_sec):
     </body>
     </html>
     """
-    components.html(youtube_html, height=450, scrolling=False)
+    components.html(youtube_html, height=450, scrolling=False, key=f"yt_iframe_{reload_key}")
 
 
 # -------------------------------------------------------------
@@ -361,6 +361,9 @@ if view_mode == "🎯 Notational Tagger":
         st.session_state["scrub_time"] = wave_ts
         st.session_state["last_wave_id"] = selected_wave_id
 
+    if "player_reload_key" not in st.session_state:
+        st.session_state["player_reload_key"] = 0
+
     # Header Metrics Bar
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Wave ID", f"#{selected_wave_id} (Wave {current_wave['wave_number']})")
@@ -389,10 +392,16 @@ if view_mode == "🎯 Notational Tagger":
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
     with col_vid:
-        st.subheader("📺 Interactive Video Player (Starts Paused)")
+        v_col1, v_col2 = st.columns([3.5, 1.5])
+        with v_col1:
+            st.subheader("📺 Interactive Video Player")
+        with v_col2:
+            if st.button("🔄 Reload Player", use_container_width=True, help="Resets player if frozen"):
+                st.session_state["player_reload_key"] += 1
+                st.rerun()
 
-        # Render player
-        render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
+        # Render player with dynamic reload key
+        render_interactive_youtube_player(video_url, st.session_state["scrub_time"], st.session_state["player_reload_key"])
 
         # Quick Tagging Panel with Paste-ready Input
         st.markdown("### ⚡ Quick Tagging Panel *(Click 'Copy Current Time' above, then Paste here)*")
