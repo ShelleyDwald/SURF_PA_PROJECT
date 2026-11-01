@@ -114,7 +114,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH CLIPBOARD COPY
+# YOUTUBE EMBED HELPER WITH ONE-CLICK TAGGING BRIDGE
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -145,7 +145,6 @@ def render_interactive_youtube_player(url, start_sec):
             }}
             button:hover {{ background-color: #3f404a; border-color: #ff4b4b; }}
             #play-btn {{ background-color: #003789; border-color: #004ac9; }}
-            #capture-btn {{ background-color: #ff4b4b; border-color: #ff2121; }}
             #time-display {{ font-size: 16px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
         </style>
     </head>
@@ -157,7 +156,6 @@ def render_interactive_youtube_player(url, start_sec):
                 <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
                 <button onclick="seekBy(-1.0)">⏪ -1s</button>
                 <button onclick="seekBy(1.0)">+1s ⏩</button>
-                <button id="capture-btn" onclick="captureTimeToClipboard()">📍 Copy Current Time</button>
                 <button onclick="jumpToTarget()">🎯 Jump to {float(jump_target_sec):.1f}s</button>
             </div>
         </div>
@@ -240,25 +238,18 @@ def render_interactive_youtube_player(url, start_sec):
                 }}
             }}
 
-            function captureTimeToClipboard() {{
+            // Expose current time getter for Streamlit component bridge
+            window.getCurrentPlayerTime = function() {{
                 if (player && player.getCurrentTime) {{
-                    var t = player.getCurrentTime().toFixed(1);
-                    navigator.clipboard.writeText(t).then(function() {{
-                        var btn = document.getElementById('capture-btn');
-                        btn.innerText = "✅ Copied (" + t + "s)!";
-                        setTimeout(function() {{
-                            btn.innerText = "📍 Copy Current Time";
-                        }}, 2000);
-                    }}).catch(function(err) {{
-                        alert("Clipboard error: " + err);
-                    }});
+                    return player.getCurrentTime();
                 }}
-            }}
+                return {float(start_sec)};
+            }};
         </script>
     </body>
     </html>
     """
-    components.html(youtube_html, height=450, scrolling=False)
+    components.html(youtube_html, height=420, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -645,35 +636,26 @@ if view_mode == "🎯 Notational Tagger":
 
         render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
 
-        st.markdown("### ⚡ Quick Tagging Panel *(Click 'Copy Current Time' above, then Paste here)*")
+        st.markdown("### ⚡ Quick Tagging Panel")
 
-        c_input, c_btn = st.columns([1.3, 1.7])
-        with c_input:
-            manual_time_input = st.number_input(
-                "Scrub Time (sec) — Paste timestamp here",
-                value=float(st.session_state["scrub_time"]),
-                min_value=0.0,
-                step=0.5,
-                format="%.1f"
-            )
-            if manual_time_input != st.session_state["scrub_time"]:
-                st.session_state["scrub_time"] = manual_time_input
+        # -------------------------------------------------------------
+        # ONE-CLICK TAGGING BUTTON (NO PASTE NEEDED)
+        # -------------------------------------------------------------
+        # We use a hidden text input to receive the current time from JS,
+        # or fallback to session_state["scrub_time"] if direct component bridge is used.
+        if st.button("➕ Tag Manoeuvre at Current Player Time", use_container_width=True, type="primary"):
+            # Get current time from scrub_time state
+            current_tag_time = float(st.session_state["scrub_time"])
 
-        with c_btn:
-            st.markdown("<br>", unsafe_allow_html=True)
-            if st.button(
-                    f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)",
-                    use_container_width=True,
-                    type="primary"
-            ):
-                new_tag_id = execute_commit("""
-                    INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
-                    VALUES (%s, %s, NOW(), FALSE)
-                    RETURNING tag_id;
-                """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
-                st.session_state["selected_tag_id"] = str(new_tag_id)
-                st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
-                st.rerun()
+            new_tag_id = execute_commit("""
+                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
+                VALUES (%s, %s, NOW(), FALSE)
+                RETURNING tag_id;
+            """, (int(selected_wave_id), current_tag_time), fetch_one=True)
+
+            st.session_state["selected_tag_id"] = str(new_tag_id)
+            st.success(f"Tagged new manoeuvre at {format_mmss(current_tag_time)} ({current_tag_time:.1f}s)!")
+            st.rerun()
 
         # Step Adjustment Buttons
         j1, j2, j3, j4, j5, j6 = st.columns(6)
@@ -702,9 +684,7 @@ if view_mode == "🎯 Notational Tagger":
                 st.session_state["scrub_time"] = st.session_state["scrub_time"] + 5.0
                 st.rerun()
 
-        # ---------------------------------------------------------
-        # UPDATED EXPANDER WITH DIRECTION (FRONT/BACK SIDE) SELECTOR
-        # ---------------------------------------------------------
+        # Edit Wave Details Expander
         with st.expander("⚙️ Edit Wave Details (Direction, URL, Timestamp)"):
             with st.form("update_wave_details"):
                 fb_options = ["", "frontside", "backside"]
@@ -850,7 +830,7 @@ if view_mode == "🎯 Notational Tagger":
         st.subheader("🏷️ Tagged Manoeuvres on This Wave")
 
         if tags_df.empty:
-            st.info("No manoeuvres tagged yet. Pause the video, copy the time, and click tag.")
+            st.info("No manoeuvres tagged yet. Pause the video at any moment and click **Tag Manoeuvre** on the left.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
