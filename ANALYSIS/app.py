@@ -8,6 +8,16 @@ import re
 # Page Configuration
 st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
 
+# Capture query params from the video player capture button
+query_params = st.query_params
+if "captured_scrub_time" in query_params:
+    try:
+        st.session_state["scrub_time"] = float(query_params["captured_scrub_time"])
+        st.query_params.clear()
+        st.rerun()
+    except ValueError:
+        pass
+
 
 # -------------------------------------------------------------
 # DATABASE CONNECTION & HELPERS (TRANSACTION-SAFE)
@@ -84,7 +94,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH API PLAY/PAUSE
+# YOUTUBE EMBED HELPER WITH API PLAY/PAUSE & CAPTURE
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -97,11 +107,7 @@ def render_interactive_youtube_player(url, start_sec):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
-        return 0.0
-
-    # We use a unique session state tracker to pass back the captured time cleanly
-    if "latest_captured_time" not in st.session_state:
-        st.session_state["latest_captured_time"] = float(start_sec)
+        return
 
     youtube_html = f"""
     <!DOCTYPE html>
@@ -206,16 +212,18 @@ def render_interactive_youtube_player(url, start_sec):
 
             function captureTime() {{
                 if (player && player.getCurrentTime) {{
-                    var t = player.getCurrentTime();
-                    // Communicate captured time back to Streamlit container via custom event or text input value sync
-                    window.parent.postMessage({{type: 'streamlit:setComponentValue', value: t}}, '*');
+                    var currentTime = player.getCurrentTime();
+                    // Reloads the parent Streamlit page passing the exact captured timestamp via query param
+                    const url = new URL(window.parent.location.href);
+                    url.searchParams.set('captured_scrub_time', currentTime);
+                    window.parent.location.href = url.href;
                 }}
             }}
         </script>
     </body>
     </html>
     """
-    return components.html(youtube_html, height=450, scrolling=False)
+    components.html(youtube_html, height=450, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -380,10 +388,10 @@ if view_mode == "🎯 Notational Tagger":
     with col_vid:
         st.subheader("📺 Interactive Video Player (Starts Paused)")
 
-        # Render the custom YouTube API player
+        # Render the custom YouTube API player starting at active session state time
         render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
 
-        # Manual Time Input Fallback & Action Button
+        # Quick Tagging Panel
         st.markdown("### ⚡ Quick Tagging Panel")
 
         c_input, c_btn = st.columns([1.2, 1.8])
@@ -399,7 +407,7 @@ if view_mode == "🎯 Notational Tagger":
                 st.session_state["scrub_time"] = manual_time_input
 
         with c_btn:
-            st.markdown("<br>", unsafe_allow_html=True)  # spacing
+            st.markdown("<br>", unsafe_allow_html=True)
             if st.button(f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])}", use_container_width=True,
                          type="primary"):
                 new_tag_id = execute_commit("""
@@ -479,8 +487,7 @@ if view_mode == "🎯 Notational Tagger":
         st.subheader("🏷️ Tagged Manoeuvres on This Wave")
 
         if tags_df.empty:
-            st.info(
-                "No manoeuvres tagged yet. Play/pause the video, check the live player time, and click 'Tag Manoeuvre'.")
+            st.info("No manoeuvres tagged yet. Play/pause the video, click 'Capture Time', and click 'Tag Manoeuvre'.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
@@ -661,5 +668,10 @@ elif view_mode == "📊 Audit Log & Export":
         st.dataframe(active_all_df, use_container_width=True)
     with tab2:
         history_df = run_query("""
-            Starts Paused, has Play/Pause toggle buttons directly integrated into the player UI!
+            SELECT m.manoeuvre_id, m.wave_id, m.tag_id, m.tagged_at_sec,
+                   mt.name AS manoeuvre_name, mt.category, m.is_deleted, m.saved_at
+            FROM manoeuvre_table m
+            LEFT JOIN manoeuvre_type_table mt ON m.manoeuvre_type_id = mt.manoeuvre_type_id
+            ORDER BY m.saved_at DESC;
         """)
+        st.dataframe(history_df, use_container_width=True)
