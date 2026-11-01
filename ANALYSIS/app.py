@@ -11,7 +11,6 @@ import re
 # -------------------------------------------------------------
 def check_password():
     """Returns `True` if the user entered the correct password."""
-
     def password_entered():
         if st.session_state["password"] == st.secrets["app_password"]:
             st.session_state["password_correct"] = True
@@ -20,18 +19,21 @@ def check_password():
             st.session_state["password_correct"] = False
 
     if "password_correct" not in st.session_state:
+        # First run: Show input for password
         st.subheader("🔒 Restricted Access")
         st.text_input("Please enter the app password:", type="password", on_change=password_entered, key="password")
         return False
     elif not st.session_state["password_correct"]:
+        # Incorrect password entered
         st.subheader("🔒 Restricted Access")
         st.text_input("Please enter the app password:", type="password", on_change=password_entered, key="password")
         st.error("😕 Password incorrect. Please try again.")
         return False
     else:
+        # Correct password
         return True
 
-
+# Stop execution here if not authenticated
 if not check_password():
     st.stop()
 
@@ -79,7 +81,7 @@ def run_query(query, params=None):
                 return pd.DataFrame(data, columns=cols)
             return pd.DataFrame()
     except psycopg2.Error as e:
-        conn.rollback()
+        conn.rollback()  # Resets connection state instantly if a query fails
         st.error(f"SQL Query Error: {e.pgerror or e}")
         return pd.DataFrame()
 
@@ -114,7 +116,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH AUTO-TAGGING COMM
+# YOUTUBE EMBED HELPER WITH CLIPBOARD COPY
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -129,9 +131,9 @@ def render_interactive_youtube_player(url, start_sec):
         st.warning("No valid YouTube URL found for this wave.")
         return
 
+    # 1 second before the target timestamp (clamped at 0)
     jump_target_sec = max(0.0, float(start_sec) - 1.0)
 
-    # We use window.parent.postMessage to communicate player time back to Streamlit container
     youtube_html = f"""
     <!DOCTYPE html>
     <html>
@@ -146,7 +148,7 @@ def render_interactive_youtube_player(url, start_sec):
             }}
             button:hover {{ background-color: #3f404a; border-color: #ff4b4b; }}
             #play-btn {{ background-color: #003789; border-color: #004ac9; }}
-            #auto-tag-btn {{ background-color: #ff4b4b; border-color: #ff2121; font-size: 15px; }}
+            #capture-btn {{ background-color: #ff4b4b; border-color: #ff2121; }}
             #time-display {{ font-size: 16px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
         </style>
     </head>
@@ -158,7 +160,7 @@ def render_interactive_youtube_player(url, start_sec):
                 <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
                 <button onclick="seekBy(-1.0)">⏪ -1s</button>
                 <button onclick="seekBy(1.0)">+1s ⏩</button>
-                <button id="auto-tag-btn" onclick="triggerAutoTag()">⚡ Tag Manoeuvre at Current Time</button>
+                <button id="capture-btn" onclick="captureTimeToClipboard()">📍 Copy Current Time</button>
                 <button onclick="jumpToTarget()">🎯 Jump to {float(jump_target_sec):.1f}s</button>
             </div>
         </div>
@@ -166,6 +168,7 @@ def render_interactive_youtube_player(url, start_sec):
         <script>
             var player;
             var targetSec = {float(jump_target_sec)};
+            var isPlaying = false;
 
             var tag = document.createElement('script');
             tag.src = "https://www.youtube.com/iframe_api";
@@ -203,8 +206,10 @@ def render_interactive_youtube_player(url, start_sec):
 
             function onPlayerStateChange(event) {{
                 if (event.data == YT.PlayerState.PLAYING) {{
+                    isPlaying = true;
                     document.getElementById('play-btn').innerText = "⏸ Pause";
                 }} else {{
+                    isPlaying = false;
                     document.getElementById('play-btn').innerText = "▶ Play";
                 }}
             }}
@@ -238,28 +243,25 @@ def render_interactive_youtube_player(url, start_sec):
                 }}
             }}
 
-            function triggerAutoTag() {{
+            function captureTimeToClipboard() {{
                 if (player && player.getCurrentTime) {{
                     var t = player.getCurrentTime().toFixed(1);
-                    // Send message back to Streamlit container component
-                    window.parent.postMessage({{
-                        type: 'streamlit:setComponentValue',
-                        value: parseFloat(t)
-                    }}, '*');
-
-                    var btn = document.getElementById('auto-tag-btn');
-                    btn.innerText = "✅ Tagged at " + t + "s!";
-                    setTimeout(function() {{
-                        btn.innerText = "⚡ Tag Manoeuvre at Current Time";
-                    }}, 2000);
+                    navigator.clipboard.writeText(t).then(function() {{
+                        var btn = document.getElementById('capture-btn');
+                        btn.innerText = "✅ Copied (" + t + "s)!";
+                        setTimeout(function() {{
+                            btn.innerText = "📍 Copy Current Time";
+                        }}, 2000);
+                    }}).catch(function(err) {{
+                        alert("Clipboard error: " + err);
+                    }});
                 }}
             }}
         </script>
     </body>
     </html>
     """
-    # Using components.html with key allows us to capture the value posted back via window.parent.postMessage
-    return components.html(youtube_html, height=450, scrolling=False)
+    components.html(youtube_html, height=450, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -394,6 +396,14 @@ if view_mode == "🎯 Notational Tagger":
         st.session_state["scrub_time"] = wave_ts
         st.session_state["last_wave_id"] = selected_wave_id
 
+    # Header Metrics Bar
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Wave ID", f"#{selected_wave_id} (Wave {current_wave['wave_number']})")
+    m2.metric("Wave Score", f"{current_wave['score']} pts")
+    m3.metric("Wave Timestamp", format_mmss(wave_ts))
+    m4.metric("Priority", "Yes" if current_wave["priority_status"] else "No")
+    m5.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
+
     tags_df = run_query("""
         SELECT 
             manoeuvre_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
@@ -416,26 +426,37 @@ if view_mode == "🎯 Notational Tagger":
     with col_vid:
         st.subheader("📺 Interactive Video Player")
 
-        # Render player and catch posted back auto-tag timestamps
-        # Note: components.html returns the value passed via window.parent.postMessage when the button is clicked!
-        auto_tagged_time = render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
+        # Render player
+        render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
 
-        # If user clicked the auto-tag button in JS, auto_tagged_time will contain the float timestamp
-        if auto_tagged_time is not None and auto_tagged_time != st.session_state.get("last_auto_tag"):
-            st.session_state["last_auto_tag"] = auto_tagged_time
-            # Instantly execute database insertion
-            new_tag_id = execute_commit("""
-                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
-                VALUES (%s, %s, NOW(), FALSE)
-                RETURNING tag_id;
-            """, (int(selected_wave_id), float(auto_tagged_time)), fetch_one=True)
-            st.session_state["selected_tag_id"] = str(new_tag_id)
-            st.success(
-                f"⚡ Automatically tagged manoeuvre at {format_mmss(auto_tagged_time)} ({auto_tagged_time:.1f}s)!")
-            st.rerun()
+        # Quick Tagging Panel with Paste-ready Input
+        st.markdown("### ⚡ Quick Tagging Panel *(Click 'Copy Current Time' above, then Paste here)*")
+
+        c_input, c_btn = st.columns([1.3, 1.7])
+        with c_input:
+            manual_time_input = st.number_input(
+                "Scrub Time (sec) — Paste timestamp here",
+                value=float(st.session_state["scrub_time"]),
+                min_value=0.0,
+                step=0.5,
+                format="%.1f"
+            )
+            if manual_time_input != st.session_state["scrub_time"]:
+                st.session_state["scrub_time"] = manual_time_input
+
+        with c_btn:
+            st.markdown("<br>", unsafe_allow_html=True)
+            if st.button(f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)", use_container_width=True, type="primary"):
+                new_tag_id = execute_commit("""
+                    INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
+                    VALUES (%s, %s, NOW(), FALSE)
+                    RETURNING tag_id;
+                """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
+                st.session_state["selected_tag_id"] = str(new_tag_id)
+                st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
+                st.rerun()
 
         # Step Adjustment Buttons
-        st.markdown("<br>", unsafe_allow_html=True)
         j1, j2, j3, j4, j5, j6 = st.columns(6)
         with j1:
             if st.button("⏪ -5s", use_container_width=True):
@@ -530,8 +551,7 @@ if view_mode == "🎯 Notational Tagger":
         st.subheader("🏷️ Tagged Manoeuvres on This Wave")
 
         if tags_df.empty:
-            st.info(
-                "No manoeuvres tagged yet. Click the **'⚡ Tag Manoeuvre at Current Time'** red button on the player!")
+            st.info("No manoeuvres tagged yet. Pause the video, copy the time, and click tag.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
