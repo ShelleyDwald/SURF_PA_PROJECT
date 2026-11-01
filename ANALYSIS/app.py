@@ -15,7 +15,7 @@ def check_password():
     def password_entered():
         if st.session_state["password"] == st.secrets["app_password"]:
             st.session_state["password_correct"] = True
-            del st.session_state["password"]  # Clear password from session state
+            del st.session_state["password"]
         else:
             st.session_state["password_correct"] = False
 
@@ -706,7 +706,7 @@ if view_mode == "🎯 Notational Tagger":
                 st.rerun()
 
         # ---------------------------------------------------------
-        # UPDATED EXPANDER WITH CACHE CLEARANCE ON UPDATE
+        # UPDATED EXPANDER WITH FORCED CACHE CLEARANCE
         # ---------------------------------------------------------
         with st.expander("⚙️ Edit Wave Details (Direction, Priority, URL, Timestamp)"):
             with st.form("update_wave_details"):
@@ -731,7 +731,7 @@ if view_mode == "🎯 Notational Tagger":
                         "UPDATE wave_table SET front_back_side = %s, priority_status = %s, video_url = %s, wave_timestamp_sec = %s WHERE wave_id = %s;",
                         (new_fb.strip() if new_fb else None, db_prio, new_url, new_ts, int(selected_wave_id))
                     )
-                    # Clear query cache so top display and metrics bar update immediately
+                    # Clear Streamlit resource cache so queries re-fetch fresh database values instantly
                     st.cache_resource.clear()
                     st.success("Wave details updated! Refreshing...")
                     st.rerun()
