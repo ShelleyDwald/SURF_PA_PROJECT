@@ -2,22 +2,10 @@ import streamlit as st
 import psycopg2
 import pandas as pd
 import plotly.graph_objects as go
-import streamlit.components.v1 as components
-import urllib.parse
 import re
 
 # Page Configuration
 st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
-
-# Check if a captured time was sent back from the native player
-query_params = st.query_params
-if "captured_scrub_time" in query_params:
-    try:
-        st.session_state["scrub_time"] = float(query_params["captured_scrub_time"])
-        st.query_params.clear()
-        st.rerun()
-    except ValueError:
-        pass
 
 
 # -------------------------------------------------------------
@@ -95,7 +83,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# INTERACTIVE YOUTUBE API PLAYER WRAPPER
+# YOUTUBE EMBED HELPER
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -104,92 +92,17 @@ def extract_youtube_id(url):
     return match.group(1) if match else None
 
 
-def render_interactive_youtube_player(url, current_target_sec):
+def render_youtube_window(url, current_target_sec):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
         return
 
-    start_sec = max(0, int(current_target_sec - 1))
+    start_sec = max(0, int(current_target_sec))
+    end_sec = int(current_target_sec + 25)
 
-    youtube_html = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <style>
-            body {{ font-family: sans-serif; margin: 0; background: transparent; color: white; text-align: center; }}
-            #player-container {{ position: relative; width: 100%; max-width: 800px; margin: 0 auto; }}
-            #controls {{ margin-top: 12px; display: flex; justify-content: center; gap: 10px; }}
-            button {{
-                background-color: #ff4b4b; color: white; border: none; padding: 12px 20px;
-                font-size: 15px; font-weight: bold; border-radius: 8px; cursor: pointer;
-                box-shadow: 0 4px 6px rgba(0,0,0,0.3); transition: background 0.2s;
-            }}
-            button:hover {{ background-color: #ff2121; }}
-            #time-display {{ font-size: 14px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
-        </style>
-    </head>
-    <body>
-        <div id="player-container">
-            <div id="time-display">Live Player Time: --:--</div>
-            <div id="youtube-player"></div>
-            <div id="controls">
-                <button onclick="captureTime()">📍 Capture This Exact Video Time</button>
-            </div>
-        </div>
-
-        <script>
-            var player;
-            var initialStart = {start_sec};
-
-            var tag = document.createElement('script');
-            tag.src = "https://www.youtube.com/iframe_api";
-            var firstScriptTag = document.getElementsByTagName('script')[0];
-            firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
-
-            function onYouTubeIframeAPIReady() {{
-                player = new YT.Player('youtube-player', {{
-                    height: '380',
-                    width: '100%',
-                    videoId: '{yt_id}',
-                    playerVars: {{
-                        'start': initialStart,
-                        'autoplay': 0,
-                        'rel': 0
-                    }},
-                    events: {{
-                        'onReady': onPlayerReady
-                    }}
-                }});
-            }}
-
-            function onPlayerReady(event) {{
-                setInterval(updateTimerDisplay, 300);
-            }}
-
-            function updateTimerDisplay() {{
-                if (player && player.getCurrentTime) {{
-                    var t = player.getCurrentTime();
-                    var m = Math.floor(t / 60);
-                    var s = Math.floor(t % 60);
-                    document.getElementById('time-display').innerText = 
-                        "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + " (" + t.toFixed(1) + "s)";
-                }}
-            }}
-
-            function captureTime() {{
-                if (player && player.getCurrentTime) {{
-                    var currentTime = player.getCurrentTime();
-                    const url = new URL(window.parent.location.href);
-                    url.searchParams.set('captured_scrub_time', currentTime);
-                    window.parent.location.href = url.href;
-                }}
-            }}
-        </script>
-    </body>
-    </html>
-    """
-    components.html(youtube_html, height=470, scrolling=False)
+    embed_url = f"https://www.youtube.com/embed/{yt_id}?start={start_sec}&end={end_sec}&autoplay=1&rel=0"
+    st.components.v1.iframe(embed_url, height=400, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -309,7 +222,7 @@ st.sidebar.divider()
 view_mode = st.sidebar.radio("App Mode", ["🎯 Notational Tagger", "📊 Audit Log & Export"])
 
 # -------------------------------------------------------------
-# MODE 1: NOTATIONAL TAGGER (INTEGRATED YOUTUBE API)
+# MODE 1: NOTATIONAL TAGGER (JOG & STEP NAVIGATION)
 # -------------------------------------------------------------
 if view_mode == "🎯 Notational Tagger":
     if not selected_wave_id:
@@ -319,7 +232,7 @@ if view_mode == "🎯 Notational Tagger":
     wave_ts = float(current_wave["wave_timestamp_sec"]) if pd.notna(current_wave["wave_timestamp_sec"]) else 60.0
     video_url = current_wave["video_url"] if pd.notna(current_wave["video_url"]) else ""
 
-    # Initialize Session State for interactive video scrubbing time
+    # Initialize Session State
     if "scrub_time" not in st.session_state or st.session_state.get("last_wave_id") != selected_wave_id:
         st.session_state["scrub_time"] = wave_ts
         st.session_state["last_wave_id"] = selected_wave_id
@@ -332,7 +245,6 @@ if view_mode == "🎯 Notational Tagger":
     m4.metric("Priority", "Yes" if current_wave["priority_status"] else "No")
     m5.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
 
-    # Fetch Active Tagged Manoeuvres & WSL Markers
     tags_df = run_query("""
         SELECT 
             manoeuvre_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
@@ -350,14 +262,52 @@ if view_mode == "🎯 Notational Tagger":
         WHERE w.wave_id = %s;
     """, (int(selected_wave_id),))
 
-    # Layout Split: Left = Interactive Video Player | Right = Tag Editor & List
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
     with col_vid:
-        st.subheader("📺 Interactive Video Player")
+        st.subheader("📺 Video Playback Window")
+        render_youtube_window(video_url, st.session_state["scrub_time"])
 
-        # Renders the YouTube IFrame API player wrapper
-        render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
+        # --- PRECISION JOG & STEP CONTROLS ---
+        st.markdown("### ⚡ Precision Video Jog Controls")
+
+        j1, j2, j3, j4, j5, j6 = st.columns(6)
+        with j1:
+            if st.button("⏪ -5s", use_container_width=True):
+                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 5.0)
+                st.rerun()
+        with j2:
+            if st.button("◀ -1s", use_container_width=True):
+                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 1.0)
+                st.rerun()
+        with j3:
+            if st.button("◀ -0.5s", use_container_width=True):
+                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 0.5)
+                st.rerun()
+        with j4:
+            if st.button("+0.5s ▶", use_container_width=True):
+                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 0.5
+                st.rerun()
+        with j5:
+            if st.button("+1s ▶", use_container_width=True):
+                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 1.0
+                st.rerun()
+        with j6:
+            if st.button("+5s ⏩", use_container_width=True):
+                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 5.0
+                st.rerun()
+
+        # Primary Action Button
+        if st.button(f"➕ Tag Manoeuvre at Current Scrub Time ({format_mmss(st.session_state['scrub_time'])})",
+                     use_container_width=True, type="primary"):
+            new_tag_id = execute_commit("""
+                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
+                VALUES (%s, %s, NOW(), FALSE)
+                RETURNING tag_id;
+            """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
+            st.session_state["selected_tag_id"] = str(new_tag_id)
+            st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
+            st.rerun()
 
         with st.expander("⚙️ Edit Wave Video URL / Official Timestamp"):
             with st.form("update_wave_video"):
@@ -371,11 +321,8 @@ if view_mode == "🎯 Notational Tagger":
                     st.success("Updated! Refreshing...")
                     st.rerun()
 
-        # ---------------------------------------------------------
-        # TIMELINE VISUALIZER & QUICK JUMP
-        # ---------------------------------------------------------
+        # Visual Timeline & Markers
         st.subheader("⏱️ Wave Timeline & WSL Markers")
-
         if not wsl_markers_df.empty:
             st.markdown("**Jump Video to Official WSL Markers:**")
             marker_cols = st.columns(min(len(wsl_markers_df), 4))
@@ -390,97 +337,48 @@ if view_mode == "🎯 Notational Tagger":
         clip_start = max(0.0, wave_ts - 1.0)
         clip_end = wave_ts + 30.0
 
-        # Plotly Visual Timeline
         fig = go.Figure()
-
         fig.add_trace(go.Scatter(
-            x=[clip_start, clip_end],
-            y=[0, 0],
-            mode="lines",
-            line=dict(color="#B8DDE1", width=6),
-            hoverinfo="skip",
-            showlegend=False
+            x=[clip_start, clip_end], y=[0, 0], mode="lines",
+            line=dict(color="#B8DDE1", width=6), hoverinfo="skip", showlegend=False
         ))
-
         fig.add_vline(
-            x=wave_ts,
-            line_dash="dash",
-            line_color="#003789",
-            annotation_text=f"Wave Start ({format_mmss(wave_ts)})",
-            annotation_position="top left"
+            x=wave_ts, line_dash="dash", line_color="#003789",
+            annotation_text=f"Wave Start ({format_mmss(wave_ts)})", annotation_position="top left"
         )
-
         if not wsl_markers_df.empty:
             fig.add_trace(go.Scatter(
-                x=wsl_markers_df["marker_timestamp_sec"],
-                y=[0] * len(wsl_markers_df),
-                mode="markers",
-                marker=dict(size=12, color="#9b59b6", symbol="square", line=dict(width=1, color="#FFFFFF")),
-                hovertext=[
-                    f"WSL {r['marker_type']}: {r['surfer_name']} ({r['score']} pts) @ {format_mmss(r['marker_timestamp_sec'])}"
-                    for _, r in wsl_markers_df.iterrows()
-                ],
-                hoverinfo="text",
-                name="WSL Markers"
+                x=wsl_markers_df["marker_timestamp_sec"], y=[0] * len(wsl_markers_df),
+                mode="markers", marker=dict(size=12, color="#9b59b6", symbol="square"),
+                hovertext=[f"WSL {r['marker_type']}: {r['surfer_name']} ({r['score']} pts)" for _, r in
+                           wsl_markers_df.iterrows()],
+                hoverinfo="text", name="WSL Markers"
             ))
-
         if not tags_df.empty:
-            colors = [
-                "#2ECC71" if c == "complete" else ("#E74C3C" if c == "incomplete" else "#F39C12")
-                for c in tags_df["completion"]
-            ]
-            labels = [
-                f"{row['manoeuvre_name'] or 'Untyped Tag'} ({format_mmss(row['tagged_at_sec'])})"
-                for _, row in tags_df.iterrows()
-            ]
+            colors = ["#2ECC71" if c == "complete" else ("#E74C3C" if c == "incomplete" else "#F39C12") for c in
+                      tags_df["completion"]]
             fig.add_trace(go.Scatter(
-                x=tags_df["tagged_at_sec"],
-                y=[0] * len(tags_df),
-                mode="markers+text",
-                marker=dict(size=16, color=colors, symbol="diamond", line=dict(width=2, color="#FFFFFF")),
-                text=[f"#{i + 1}" for i in range(len(tags_df))],
-                textposition="top center",
-                hovertext=labels,
-                hoverinfo="text",
-                name="User Tags"
+                x=tags_df["tagged_at_sec"], y=[0] * len(tags_df),
+                mode="markers+text", marker=dict(size=16, color=colors, symbol="diamond"),
+                text=[f"#{i + 1}" for i in range(len(tags_df))], textposition="top center",
+                hoverinfo="text", name="User Tags"
             ))
-
         fig.update_layout(
-            height=140,
-            margin=dict(l=20, r=20, t=30, b=30),
-            xaxis=dict(
-                title="Video Time (Seconds)",
-                range=[clip_start - 2, clip_end + 2],
-                showgrid=True,
-                tickformat=".0f"
-            ),
-            yaxis=dict(visible=False, range=[-1, 1.5]),
-            plot_bgcolor="rgba(0,0,0,0)",
-            showlegend=False
+            height=130, margin=dict(l=20, r=20, t=30, b=30),
+            xaxis=dict(title="Video Time (Seconds)", range=[clip_start - 2, clip_end + 2], showgrid=True),
+            yaxis=dict(visible=False, range=[-1, 1.5]), plot_bgcolor="rgba(0,0,0,0)", showlegend=False
         )
         st.plotly_chart(fig, use_container_width=True)
 
-        # Action Button to commit the captured scrub time as a new tag
-        if st.button(f"➕ Create Manoeuvre Tag at Captured Time ({format_mmss(st.session_state['scrub_time'])})",
-                     use_container_width=True, type="primary"):
-            new_tag_id = execute_commit("""
-                INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
-                VALUES (%s, %s, NOW(), FALSE)
-                RETURNING tag_id;
-            """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
-            st.session_state["selected_tag_id"] = str(new_tag_id)
-            st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
-            st.rerun()
-
     # ---------------------------------------------------------
-    # RIGHT COLUMN: TAG LIST & MANOEUVRE ATTRIBUTE EDITOR
+    # RIGHT COLUMN: TAG LIST & ATTRIBUTE EDITOR
     # ---------------------------------------------------------
     with col_editor:
         st.subheader("🏷️ Tagged Manoeuvres on This Wave")
 
         if tags_df.empty:
             st.info(
-                "No manoeuvres tagged yet. Play the video, pause at a manoeuvre, click 'Capture This Exact Video Time', and then click 'Create Manoeuvre Tag'.")
+                "No manoeuvres tagged yet. Use the jog buttons to navigate the video and click 'Tag Manoeuvre at Current Scrub Time'.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
@@ -505,7 +403,7 @@ if view_mode == "🎯 Notational Tagger":
 
             active_row = tags_df[tags_df["tag_id"].astype(str) == active_tag_id].iloc[0]
 
-            if st.button(f"▶️ Jump Player to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"):
+            if st.button(f"▶️ Jump Jogger to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"):
                 st.session_state["scrub_time"] = float(active_row["tagged_at_sec"])
                 st.rerun()
 
@@ -515,7 +413,6 @@ if view_mode == "🎯 Notational Tagger":
             m_types_df = run_query(
                 "SELECT manoeuvre_type_id, name, category FROM manoeuvre_type_table ORDER BY category, name;")
             m_types_df["label"] = m_types_df["name"] + " (" + m_types_df["category"] + ")"
-
             type_options = ["➕ Add New Manoeuvre Type..."] + list(m_types_df["label"])
 
             current_type_idx = 0
@@ -531,10 +428,7 @@ if view_mode == "🎯 Notational Tagger":
             st.markdown("#### Manoeuvre Classification & Details")
             selected_type_label = st.selectbox("Manoeuvre Type", options=type_options, index=current_type_idx)
 
-            new_type_name = None
-            new_type_category = None
-            selected_category = None
-            selected_m_type_id = None
+            new_type_name, new_type_category, selected_category, selected_m_type_id = None, None, None, None
 
             if selected_type_label == "➕ Add New Manoeuvre Type...":
                 st.info("Define the new manoeuvre type below:")
@@ -552,10 +446,8 @@ if view_mode == "🎯 Notational Tagger":
             with st.form("manoeuvre_annotation_form"):
                 edited_time_sec = st.number_input(
                     "Tagged Video Timestamp (sec)",
-                    min_value=float(clip_start),
-                    max_value=float(clip_end),
-                    value=float(active_row["tagged_at_sec"]),
-                    step=0.1
+                    min_value=float(clip_start), max_value=float(clip_end),
+                    value=float(active_row["tagged_at_sec"]), step=0.1
                 )
                 st.caption(f"Equivalent Time: **{format_mmss(edited_time_sec)}**")
 
@@ -564,50 +456,34 @@ if view_mode == "🎯 Notational Tagger":
                 loc_opts = ["", "pocket", "lip", "shoulder", "close-out"]
 
                 with c1:
-                    completion = st.selectbox(
-                        "Completion",
-                        options=comp_opts,
-                        index=comp_opts.index(active_row["completion"]) if active_row["completion"] in comp_opts else 0
-                    )
+                    completion = st.selectbox("Completion", options=comp_opts,
+                                              index=comp_opts.index(active_row["completion"]) if active_row[
+                                                                                                     "completion"] in comp_opts else 0)
                 with c2:
-                    location = st.selectbox(
-                        "Wave Location",
-                        options=loc_opts,
-                        index=loc_opts.index(active_row["location"]) if active_row["location"] in loc_opts else 0
-                    )
+                    location = st.selectbox("Wave Location", options=loc_opts,
+                                            index=loc_opts.index(active_row["location"]) if active_row[
+                                                                                                "location"] in loc_opts else 0)
 
                 grab_opts = ["", "no grab", "frontside/indy", "slob", "lien", "mute", "stale"]
                 land_opts = ["", "lip", "whitewash", "mid-face", "flats"]
                 barrel_opts = ["", "clean", "chandelier", "through the lip"]
 
-                aerial_grab = None
-                aerial_landing = None
-                barrel_exit = None
+                aerial_grab, aerial_landing, barrel_exit = None, None, None
 
                 if selected_category == "air":
                     st.markdown("##### ✈️ Aerial Specifics")
                     ac1, ac2 = st.columns(2)
                     with ac1:
-                        aerial_grab = st.selectbox(
-                            "Aerial Grab",
-                            options=grab_opts,
-                            index=grab_opts.index(active_row["aerial_grab"]) if active_row[
-                                                                                    "aerial_grab"] in grab_opts else 0
-                        )
+                        aerial_grab = st.selectbox("Aerial Grab", options=grab_opts,
+                                                   index=grab_opts.index(active_row["aerial_grab"]) if active_row[
+                                                                                                           "aerial_grab"] in grab_opts else 0)
                     with ac2:
-                        aerial_landing = st.selectbox(
-                            "Aerial Landing",
-                            options=land_opts,
-                            index=0
-                        )
+                        aerial_landing = st.selectbox("Aerial Landing", options=land_opts, index=0)
                 elif selected_category in ["tube", "barrel"]:
                     st.markdown("##### 🌊 Barrel Specifics")
-                    barrel_exit = st.selectbox(
-                        "Barrel Exit",
-                        options=barrel_opts,
-                        index=barrel_opts.index(active_row["barrel_exit"]) if active_row[
-                                                                                  "barrel_exit"] in barrel_opts else 0
-                    )
+                    barrel_exit = st.selectbox("Barrel Exit", options=barrel_opts,
+                                               index=barrel_opts.index(active_row["barrel_exit"]) if active_row[
+                                                                                                         "barrel_exit"] in barrel_opts else 0)
 
                 btn_save, btn_delete = st.columns([2, 1])
                 with btn_save:
@@ -623,8 +499,7 @@ if view_mode == "🎯 Notational Tagger":
                             st.stop()
                         selected_m_type_id = execute_commit(
                             "INSERT INTO manoeuvre_type_table (name, category) VALUES (%s, %s) RETURNING manoeuvre_type_id;",
-                            (new_type_name.strip(), new_type_category),
-                            fetch_one=True
+                            (new_type_name.strip(), new_type_category), fetch_one=True
                         )
 
                     execute_commit("""
@@ -635,14 +510,8 @@ if view_mode == "🎯 Notational Tagger":
                         )
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), FALSE);
                     """, (
-                        int(selected_wave_id),
-                        active_tag_id,
-                        float(edited_time_sec),
-                        selected_m_type_id,
-                        completion or None,
-                        location or None,
-                        aerial_grab or None,
-                        aerial_landing or None,
+                        int(selected_wave_id), active_tag_id, float(edited_time_sec), selected_m_type_id,
+                        completion or None, location or None, aerial_grab or None, aerial_landing or None,
                         barrel_exit or None
                     ))
                     st.success("Saved new timestamped row to manoeuvre_table!")
@@ -657,19 +526,13 @@ if view_mode == "🎯 Notational Tagger":
                         )
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE);
                     """, (
-                        int(selected_wave_id),
-                        active_tag_id,
-                        float(active_row["tagged_at_sec"]),
+                        int(selected_wave_id), active_tag_id, float(active_row["tagged_at_sec"]),
                         int(active_row["manoeuvre_type_id"]) if pd.notna(active_row["manoeuvre_type_id"]) else None,
-                        active_row["completion"],
-                        active_row["location"],
-                        active_row["aerial_grab"],
-                        active_row["aerial_landing"],
-                        active_row["barrel_exit"]
+                        active_row["completion"], active_row["location"], active_row["aerial_grab"],
+                        active_row["aerial_landing"], active_row["barrel_exit"]
                     ))
                     st.warning("Tag removed from active wave timeline.")
                     st.rerun()
-
 
 # -------------------------------------------------------------
 # MODE 2: AUDIT LOG & ANALYTICS VIEW
