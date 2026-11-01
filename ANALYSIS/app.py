@@ -706,7 +706,7 @@ if view_mode == "🎯 Notational Tagger":
                 st.rerun()
 
         # ---------------------------------------------------------
-        # UPDATED EXPANDER WITH CACHE-CLEARING ON UPDATE
+        # UPDATED EXPANDER WITH CACHE CLEARANCE ON UPDATE
         # ---------------------------------------------------------
         with st.expander("⚙️ Edit Wave Details (Direction, Priority, URL, Timestamp)"):
             with st.form("update_wave_details"):
