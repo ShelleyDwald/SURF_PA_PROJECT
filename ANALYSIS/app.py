@@ -324,7 +324,7 @@ if view_mode == "🎯 Notational Tagger":
 
         st.markdown(f"**Select Current Video Timestamp:**")
 
-        # Clean MM:SS Dropdown Selector (Replaces confusing decimal slider numbers like 8439.00)
+        # Clean MM:SS Dropdown Selector
         selected_time_sec = st.selectbox(
             "Choose exact video timestamp (MM:SS):",
             options=time_options,
@@ -456,7 +456,8 @@ if view_mode == "🎯 Notational Tagger":
 
             active_row = tags_df[tags_df["tag_id"].astype(str) == active_tag_id].iloc[0]
 
-            if st.button(f"▶️ Jump Video to Tag ({format_mmss(active_row['tagged_at_sec'])})"):
+            # FIXED: Clicking this button directly jumps the video player to the tag time without opening dropdowns
+            if st.button(f"▶️ Jump Video to Tag ({format_mmss(active_row['tagged_at_sec'])})", key="jump_tag_btn"):
                 st.session_state["scrub_time"] = float(active_row["tagged_at_sec"])
                 st.rerun()
 
@@ -480,7 +481,8 @@ if view_mode == "🎯 Notational Tagger":
                 current_type_idx = 1
 
             st.markdown("#### Manoeuvre Classification & Details")
-            selected_type_label = st.selectbox("Manoeuvre Type", options=type_options, index=current_type_idx)
+            selected_type_label = st.selectbox("Manoeuvre Type", options=type_options, index=current_type_idx,
+                                               key="manoeuvre_type_select")
 
             new_type_name = None
             new_type_category = None
@@ -491,9 +493,10 @@ if view_mode == "🎯 Notational Tagger":
                 st.info("Define the new manoeuvre type below:")
                 nt_col1, nt_col2 = st.columns(2)
                 with nt_col1:
-                    new_type_name = st.text_input("New Manoeuvre Name")
+                    new_type_name = st.text_input("New Manoeuvre Name", key="new_m_name")
                 with nt_col2:
-                    new_type_category = st.selectbox("Category", ["air", "turn", "tube", "fin-throw", "other"])
+                    new_type_category = st.selectbox("Category", ["air", "turn", "tube", "fin-throw", "other"],
+                                                     key="new_m_cat")
                 selected_category = new_type_category
             else:
                 matched_row = m_types_df[m_types_df["label"] == selected_type_label].iloc[0]
@@ -647,7 +650,7 @@ elif view_mode == "📊 Audit Log & Export":
         st.dataframe(active_all_df, use_container_width=True)
     with tab2:
         history_df = run_query("""
-            SELECT m.manoeuvre_id, m.wave_id, m.tag_id, m.tagged_at_sec,
+            SELECT m.manoeuvre_id, m.wave_id, m.tag_id, m.tagged_at_spec,
                    mt.name AS manoeuvre_name, mt.category, m.is_deleted, m.saved_at
             FROM manoeuvre_table m
             LEFT JOIN manoeuvre_type_table mt ON m.manoeuvre_type_id = mt.manoeuvre_type_id
