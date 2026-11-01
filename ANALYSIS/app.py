@@ -70,9 +70,10 @@ def execute_commit(query, params=None, fetch_one=False):
 # TIME FORMATTING HELPERS
 # -------------------------------------------------------------
 def format_mmss(total_seconds):
-    """Converts total seconds into MM:SS format (e.g. 20383 -> 339:43 or 03:23)."""
+    """Converts total seconds into MM:SS or HH:MM:SS format (e.g. 20383 -> 05:39:43)."""
     if pd.isna(total_seconds):
         return "00:00"
+    total_seconds = float(total_seconds)
     m = int(total_seconds // 60)
     s = int(total_seconds % 60)
     h = int(m // 60)
@@ -224,7 +225,7 @@ st.sidebar.divider()
 view_mode = st.sidebar.radio("App Mode", ["🎯 Notational Tagger", "📊 Audit Log & Export"])
 
 # -------------------------------------------------------------
-# MODE 1: NOTATIONAL TAGGER (CONNECTED SLIDER + VIDEO)
+# MODE 1: NOTATIONAL TAGGER (CONNECTED TIME SELECTOR + VIDEO)
 # -------------------------------------------------------------
 if view_mode == "🎯 Notational Tagger":
     if not selected_wave_id:
@@ -265,13 +266,13 @@ if view_mode == "🎯 Notational Tagger":
         WHERE w.wave_id = %s;
     """, (int(selected_wave_id),))
 
-    # Layout Split: Left = Video + Scrubbing Slider | Right = Tag Editor
+    # Layout Split: Left = Video + Time Selector | Right = Tag Editor
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
     with col_vid:
         st.subheader(f"📺 Video Playback (Viewing around {format_mmss(st.session_state['scrub_time'])})")
 
-        # Renders YouTube window centered on the active scrub time (1s before, 30s after, paused by default)
+        # Renders YouTube window paused by default (1s before, 30s after)
         render_youtube_window(video_url, st.session_state["scrub_time"])
 
         with st.expander("⚙️ Edit Wave Video URL / Official Timestamp"):
@@ -287,7 +288,7 @@ if view_mode == "🎯 Notational Tagger":
                     st.rerun()
 
         # ---------------------------------------------------------
-        # INTERACTIVE TIMELINE & TAGGER SLIDER (1s Before, 30s After)
+        # INTERACTIVE TIMELINE & MM:SS TIME SELECTOR (1s Before, 30s After)
         # ---------------------------------------------------------
         st.subheader("⏱️ Video Timeline & Quick Jump Scrub")
 
@@ -303,28 +304,37 @@ if view_mode == "🎯 Notational Tagger":
                         st.session_state["scrub_time"] = float(r["marker_timestamp_sec"])
                         st.rerun()
 
-        # Clip Window: 1s before, 30s after
+        # Clip Window: 1s before, 30s after wave timestamp
         clip_start = max(0.0, wave_ts - 1.0)
         clip_end = wave_ts + 30.0
 
+        # Build clean MM:SS options list spaced by 0.5 seconds
+        time_options = []
+        curr = clip_start
+        while curr <= clip_end:
+            time_options.append(round(curr, 1))
+            curr += 0.5
+
+        # Ensure current scrub time is in options
         current_scrub = float(st.session_state["scrub_time"])
         current_scrub = max(clip_start, min(clip_end, current_scrub))
 
-        st.markdown(f"**Scrub Video Window (Current Time: {format_mmss(current_scrub)} — Raw: {current_scrub:.1f}s)**")
+        # Find closest available option
+        closest_sec = min(time_options, key=lambda x: abs(x - current_scrub))
 
-        # Slider formatted cleanly (no raw 8439.00 integer confusion)
-        selected_slider_sec = st.slider(
-            "Drag slider to scrub through video frames and choose moment to tag:",
-            min_value=float(clip_start),
-            max_value=float(clip_end),
-            value=current_scrub,
-            step=0.5,
-            format="%.1fs",
-            key="timeline_slider"
+        st.markdown(f"**Select Current Video Timestamp:**")
+
+        # Clean MM:SS Dropdown Selector (Replaces confusing decimal slider numbers like 8439.00)
+        selected_time_sec = st.selectbox(
+            "Choose exact video timestamp (MM:SS):",
+            options=time_options,
+            index=time_options.index(closest_sec) if closest_sec in time_options else 0,
+            format_func=lambda sec: f"{format_mmss(sec)} ({sec:.1f}s)",
+            key="timeline_time_select"
         )
 
-        if selected_slider_sec != st.session_state["scrub_time"]:
-            st.session_state["scrub_time"] = selected_slider_sec
+        if selected_time_sec != st.session_state["scrub_time"]:
+            st.session_state["scrub_time"] = float(selected_time_sec)
             st.rerun()
 
         # Plotly Visual Timeline
@@ -401,7 +411,7 @@ if view_mode == "🎯 Notational Tagger":
         )
         st.plotly_chart(fig, use_container_width=True)
 
-        # Action Button: Tag Manoeuvre at current scrub time
+        # Action Button: Tag Manoeuvre at exact selected time matching the video window
         if st.button(f"➕ Tag Manoeuvre at Current Time ({format_mmss(st.session_state['scrub_time'])})",
                      use_container_width=True, type="primary"):
             new_tag_id = execute_commit("""
@@ -421,7 +431,7 @@ if view_mode == "🎯 Notational Tagger":
 
         if tags_df.empty:
             st.info(
-                "No manoeuvres tagged yet. Adjust the timeline slider under the video to your desired moment and click 'Tag Manoeuvre at Current Time'.")
+                "No manoeuvres tagged yet. Select your desired moment from the time selector under the video and click 'Tag Manoeuvre at Current Time'.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({row['tagged_at_sec'] - wave_ts:+.1f}s) | "
@@ -539,7 +549,7 @@ if view_mode == "🎯 Notational Tagger":
                         aerial_landing = st.selectbox(
                             "Aerial Landing",
                             options=land_opts,
-                            index=landing_opts_idx if 'landing_opts_idx' in locals() else 0  # fallback safe
+                            index=0
                         )
                 elif selected_category in ["tube", "barrel"]:
                     st.markdown("##### 🌊 Barrel Specifics")
