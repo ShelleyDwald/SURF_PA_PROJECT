@@ -8,16 +8,6 @@ import re
 # Page Configuration
 st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
 
-# Capture query params from the video player capture button
-if "captured_scrub_time" in st.query_params:
-    try:
-        val = st.query_params["captured_scrub_time"]
-        st.session_state["scrub_time"] = float(val)
-        st.query_params.clear()
-        st.rerun()
-    except ValueError:
-        pass
-
 
 # -------------------------------------------------------------
 # DATABASE CONNECTION & HELPERS (TRANSACTION-SAFE)
@@ -94,7 +84,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH API PLAY/PAUSE & CAPTURE
+# YOUTUBE EMBED HELPER WITH CLIPBOARD COPY
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -116,26 +106,26 @@ def render_interactive_youtube_player(url, start_sec):
         <style>
             body {{ font-family: sans-serif; margin: 0; background: #0e1117; color: white; text-align: center; }}
             #player-container {{ position: relative; width: 100%; max-width: 750px; margin: 0 auto; }}
-            #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 12px; }}
+            #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }}
             button {{
-                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 10px 18px;
+                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 10px 16px;
                 font-size: 14px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
             }}
             button:hover {{ background-color: #3f404a; border-color: #ff4b4b; }}
             #play-btn {{ background-color: #003789; border-color: #004ac9; }}
             #capture-btn {{ background-color: #ff4b4b; border-color: #ff2121; }}
-            #time-display {{ font-size: 15px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
+            #time-display {{ font-size: 16px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
         </style>
     </head>
     <body>
         <div id="player-container">
-            <div id="time-display">Time: 00:00</div>
+            <div id="time-display">▶ Player Ready (Paused)</div>
             <div id="youtube-player"></div>
             <div id="controls">
                 <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
                 <button onclick="seekBy(-1.0)">⏪ -1s</button>
                 <button onclick="seekBy(1.0)">+1s ⏩</button>
-                <button id="capture-btn" onclick="captureTime()">📍 Capture Time</button>
+                <button id="capture-btn" onclick="captureTimeToClipboard()">📍 Copy Current Time</button>
             </div>
         </div>
 
@@ -210,19 +200,25 @@ def render_interactive_youtube_player(url, start_sec):
                 }}
             }}
 
-            function captureTime() {{
+            function captureTimeToClipboard() {{
                 if (player && player.getCurrentTime) {{
-                    var currentTime = player.getCurrentTime();
-                    const url = new URL(window.parent.location.href);
-                    url.searchParams.set('captured_scrub_time', currentTime);
-                    window.parent.location.href = url.href;
+                    var t = player.getCurrentTime().toFixed(1);
+                    navigator.clipboard.writeText(t).then(function() {{
+                        var btn = document.getElementById('capture-btn');
+                        btn.innerText = "✅ Copied (" + t + "s)!";
+                        setTimeout(function() {{
+                            btn.innerText = "📍 Copy Current Time";
+                        }}, 2000);
+                    }}).catch(function(err) {{
+                        alert("Clipboard error: " + err);
+                    }});
                 }}
             }}
         </script>
     </body>
     </html>
     """
-    components.html(youtube_html, height=450, scrolling=False)
+    components.html(youtube_html, height=440, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -387,16 +383,16 @@ if view_mode == "🎯 Notational Tagger":
     with col_vid:
         st.subheader("📺 Interactive Video Player (Starts Paused)")
 
-        # Render player (query parameters handle state sync)
+        # Render player
         render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
 
-        # Quick Tagging Panel
-        st.markdown("### ⚡ Quick Tagging Panel")
+        # Quick Tagging Panel with Paste-ready Input
+        st.markdown("### ⚡ Quick Tagging Panel *(Click 'Copy Current Time' above, then Paste here)*")
 
-        c_input, c_btn = st.columns([1.2, 1.8])
+        c_input, c_btn = st.columns([1.3, 1.7])
         with c_input:
             manual_time_input = st.number_input(
-                "Scrub Time (sec)",
+                "Scrub Time (sec) — Paste timestamp here",
                 value=float(st.session_state["scrub_time"]),
                 min_value=0.0,
                 step=0.5,
@@ -407,8 +403,7 @@ if view_mode == "🎯 Notational Tagger":
 
         with c_btn:
             st.markdown("<br>", unsafe_allow_html=True)
-            if st.button(f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])}", use_container_width=True,
-                         type="primary"):
+            if st.button(f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)", use_container_width=True, type="primary"):
                 new_tag_id = execute_commit("""
                     INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
                     VALUES (%s, %s, NOW(), FALSE)
@@ -416,6 +411,33 @@ if view_mode == "🎯 Notational Tagger":
                 """, (int(selected_wave_id), float(st.session_state["scrub_time"])), fetch_one=True)
                 st.session_state["selected_tag_id"] = str(new_tag_id)
                 st.success(f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!")
+                st.rerun()
+
+        # Step Adjustment Buttons
+        j1, j2, j3, j4, j5, j6 = st.columns(6)
+        with j1:
+            if st.button("⏪ -5s", use_container_width=True):
+                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 5.0)
+                st.rerun()
+        with j2:
+            if st.button("◀ -1s", use_container_width=True):
+                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 1.0)
+                st.rerun()
+        with j3:
+            if st.button("◀ -0.5s", use_container_width=True):
+                st.session_state["scrub_time"] = max(0.0, st.session_state["scrub_time"] - 0.5)
+                st.rerun()
+        with j4:
+            if st.button("+0.5s ▶", use_container_width=True):
+                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 0.5
+                st.rerun()
+        with j5:
+            if st.button("+1s ▶", use_container_width=True):
+                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 1.0
+                st.rerun()
+        with j6:
+            if st.button("+5s ⏩", use_container_width=True):
+                st.session_state["scrub_time"] = st.session_state["scrub_time"] + 5.0
                 st.rerun()
 
         with st.expander("⚙️ Edit Wave Video URL / Official Timestamp"):
@@ -486,7 +508,7 @@ if view_mode == "🎯 Notational Tagger":
         st.subheader("🏷️ Tagged Manoeuvres on This Wave")
 
         if tags_df.empty:
-            st.info("No manoeuvres tagged yet. Play/pause the video, click 'Capture Time', and click 'Tag Manoeuvre'.")
+            st.info("No manoeuvres tagged yet. Pause the video, copy the time, and click tag.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
