@@ -119,19 +119,20 @@ def render_interactive_youtube_player(url, start_sec):
     </head>
     <body>
         <div id="player-container">
-            <div id="time-display">▶ Player Ready (Paused)</div>
+            <div id="time-display">▶ Player Ready</div>
             <div id="youtube-player"></div>
             <div id="controls">
                 <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
                 <button onclick="seekBy(-1.0)">⏪ -1s</button>
                 <button onclick="seekBy(1.0)">+1s ⏩</button>
                 <button id="capture-btn" onclick="captureTimeToClipboard()">📍 Copy Current Time</button>
+                <button onclick="jumpToTarget()">🎯 Jump to {float(start_sec):.1f}s</button>
             </div>
         </div>
 
         <script>
             var player;
-            var initialStart = {float(start_sec)};
+            var targetSec = {float(start_sec)};
             var isPlaying = false;
 
             var tag = document.createElement('script');
@@ -145,7 +146,7 @@ def render_interactive_youtube_player(url, start_sec):
                     width: '100%',
                     videoId: '{yt_id}',
                     playerVars: {{
-                        'start': initialStart,
+                        'start': Math.floor(targetSec),
                         'autoplay': 0,
                         'controls': 1,
                         'rel': 0
@@ -159,6 +160,13 @@ def render_interactive_youtube_player(url, start_sec):
 
             function onPlayerReady(event) {{
                 setInterval(updateTimerDisplay, 300);
+            }}
+
+            function jumpToTarget() {{
+                if (player && player.seekTo) {{
+                    player.seekTo(targetSec, true);
+                    player.pauseVideo();
+                }}
             }}
 
             function onPlayerStateChange(event) {{
@@ -218,7 +226,7 @@ def render_interactive_youtube_player(url, start_sec):
     </body>
     </html>
     """
-    components.html(youtube_html, height=440, scrolling=False)
+    components.html(youtube_html, height=450, scrolling=False)
 
 
 # -------------------------------------------------------------
