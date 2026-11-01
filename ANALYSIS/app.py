@@ -71,87 +71,123 @@ def render_youtube_window(url, start_sec, end_sec):
 
 
 # -------------------------------------------------------------
-# SIDEBAR: CASCADING FILTERS
+# SIDEBAR: CASCADING FILTERS & ID INSPECTION
 # -------------------------------------------------------------
 st.sidebar.title("🏄‍♂️ Wave Selector")
 
-# 1. Competition Filter
-comp_df = run_query("SELECT competition_id, competition_name FROM competition_table ORDER BY competition_start_date DESC, competition_id DESC;")
+advanced_id_mode = st.sidebar.checkbox("🔍 Advanced: Filter by Exact IDs", value=False)
 
-if comp_df.empty:
-    st.sidebar.warning("No competitions in DB yet.")
-    selected_wave_id = None
+if advanced_id_mode:
+    st.sidebar.subheader("Direct ID Lookup")
+    sel_comp_id = st.sidebar.number_input("Competition ID", min_value=1, step=1, value=1)
+    sel_round_id = st.sidebar.number_input("Round ID", min_value=1, step=1, value=1)
+    sel_heat_id = st.sidebar.number_input("Heat ID", min_value=1, step=1, value=1)
+    sel_heat_surfer_id = st.sidebar.number_input("Heat Surfer ID", min_value=1, step=1, value=1)
+    selected_wave_id = st.sidebar.number_input("Wave ID", min_value=1, step=1, value=1)
+
+    # Fetch current wave details for advanced mode
+    wave_check = run_query("""
+        SELECT w.wave_id, w.wave_number, w.score, w.priority_status, w.front_back_side, w.video_url, w.wave_timestamp_sec
+        FROM wave_table w
+        WHERE w.wave_id = %s;
+    """, (int(selected_wave_id),))
+
+    if wave_check.empty:
+        st.warning(f"Wave ID {selected_wave_id} not found in database.")
+        current_wave = None
+    else:
+        current_wave = wave_check.iloc[0]
+
 else:
-    comp_map = dict(zip(comp_df["competition_name"], comp_df["competition_id"]))
-    sel_comp_name = st.sidebar.selectbox("1. Competition", list(comp_map.keys()))
-    sel_comp_id = comp_map[sel_comp_name]
+    # 1. Competition Filter (Showing Name + Competition ID)
+    comp_df = run_query(
+        "SELECT competition_id, competition_name FROM competition_table ORDER BY competition_start_date DESC, competition_id DESC;")
 
-    # 2. Round Filter
-    round_df = run_query(
-        "SELECT round_id, round_name, round_division FROM round_table WHERE competition_id = %s ORDER BY round_order, round_id;",
-        (sel_comp_id,)
-    )
-    if round_df.empty:
-        st.sidebar.info("No rounds found for this competition.")
+    if comp_df.empty:
+        st.sidebar.warning("No competitions in DB yet.")
         selected_wave_id = None
     else:
-        round_df["label"] = round_df["round_name"] + round_df["round_division"].fillna("").apply(lambda x: f" ({x})" if x else "")
-        round_map = dict(zip(round_df["label"], round_df["round_id"]))
-        sel_round_label = st.sidebar.selectbox("2. Round", list(round_map.keys()))
-        sel_round_id = round_map[sel_round_label]
+        comp_df["label"] = comp_df["competition_name"] + " (ID: " + comp_df["competition_id"].astype(str) + ")"
+        comp_map = dict(zip(comp_df["label"], comp_df["competition_id"]))
+        sel_comp_label = st.sidebar.selectbox("1. Competition", list(comp_map.keys()))
+        sel_comp_id = comp_map[sel_comp_label]
 
-        # 3. Heat Filter
-        heat_df = run_query(
-            "SELECT heat_id, heat_number FROM heat_table WHERE round_id = %s ORDER BY heat_number;",
-            (sel_round_id,)
+        # 2. Round Filter (Showing Round Name, Division, + Round ID)
+        round_df = run_query(
+            "SELECT round_id, round_name, round_division FROM round_table WHERE competition_id = %s ORDER BY round_order, round_id;",
+            (sel_comp_id,)
         )
-        if heat_df.empty:
-            st.sidebar.info("No heats found for this round.")
+        if round_df.empty:
+            st.sidebar.info("No rounds found for this competition.")
             selected_wave_id = None
         else:
-            heat_df["label"] = "Heat " + heat_df["heat_number"].astype(str)
-            heat_map = dict(zip(heat_df["label"], heat_df["heat_id"]))
-            sel_heat_label = st.sidebar.selectbox("3. Heat", list(heat_map.keys()))
-            sel_heat_id = heat_map[sel_heat_label]
+            round_df["label"] = (
+                    round_df["round_name"]
+                    + round_df["round_division"].fillna("").apply(lambda x: f" ({x})" if x else "")
+                    + " [Round ID: " + round_df["round_id"].astype(str) + "]"
+            )
+            round_map = dict(zip(round_df["label"], round_df["round_id"]))
+            sel_round_label = st.sidebar.selectbox("2. Round", list(round_map.keys()))
+            sel_round_id = round_map[sel_round_label]
 
-            # 4. Surfer Filter
-            surfer_df = run_query("""
-                SELECT hs.heat_surfer_id, s.first_name || ' ' || s.last_name AS surfer_name, hs.jersey_colour
-                FROM heat_surfer_table hs
-                JOIN surfer_table s ON hs.surfer_id = s.surfer_id
-                WHERE hs.heat_id = %s
-                ORDER BY hs.place_in_heat NULLS LAST, surfer_name;
-            """, (sel_heat_id,))
-
-            if surfer_df.empty:
-                st.sidebar.info("No surfers found in this heat.")
+            # 3. Heat Filter (Showing Heat # + Heat ID)
+            heat_df = run_query(
+                "SELECT heat_id, heat_number FROM heat_table WHERE round_id = %s ORDER BY heat_number;",
+                (sel_round_id,)
+            )
+            if heat_df.empty:
+                st.sidebar.info("No heats found for this round.")
                 selected_wave_id = None
             else:
-                surfer_df["label"] = surfer_df["surfer_name"] + surfer_df["jersey_colour"].fillna("").apply(lambda x: f" [{x}]" if x else "")
-                surfer_map = dict(zip(surfer_df["label"], surfer_df["heat_surfer_id"]))
-                sel_surfer_label = st.sidebar.selectbox("4. Surfer", list(surfer_map.keys()))
-                sel_heat_surfer_id = surfer_map[sel_surfer_label]
+                heat_df["label"] = "Heat " + heat_df["heat_number"].astype(str) + " [Heat ID: " + heat_df[
+                    "heat_id"].astype(str) + "]"
+                heat_map = dict(zip(heat_df["label"], heat_df["heat_id"]))
+                sel_heat_label = st.sidebar.selectbox("3. Heat", list(heat_map.keys()))
+                sel_heat_id = heat_map[sel_heat_label]
 
-                # 5. Wave Filter (Showing Wave ID, Wave #, and Wave Score)
-                wave_df = run_query("""
-                    SELECT wave_id, wave_number, score, priority_status, front_back_side, video_url, wave_timestamp_sec
-                    FROM wave_table
-                    WHERE heat_surfer_id = %s
-                    ORDER BY wave_number;
-                """, (sel_heat_surfer_id,))
+                # 4. Surfer Filter (Showing Name, Jersey, Surfer ID, & Heat Surfer ID)
+                surfer_df = run_query("""
+                    SELECT hs.heat_surfer_id, hs.surfer_id, s.first_name || ' ' || s.last_name AS surfer_name, hs.jersey_colour
+                    FROM heat_surfer_table hs
+                    JOIN surfer_table s ON hs.surfer_id = s.surfer_id
+                    WHERE hs.heat_id = %s
+                    ORDER BY hs.place_in_heat NULLS LAST, surfer_name;
+                """, (sel_heat_id,))
 
-                if wave_df.empty:
-                    st.sidebar.info("No waves found for this surfer.")
+                if surfer_df.empty:
+                    st.sidebar.info("No surfers found in this heat.")
                     selected_wave_id = None
                 else:
-                    wave_df["label"] = wave_df.apply(
-                        lambda r: f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — Score: {r['score'] if pd.notna(r['score']) else 'N/A'}",
-                        axis=1
+                    surfer_df["label"] = (
+                            surfer_df["surfer_name"]
+                            + surfer_df["jersey_colour"].fillna("").apply(lambda x: f" [{x}]" if x else "")
+                            + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
                     )
-                    wave_map = dict(zip(wave_df["label"], wave_df["wave_id"]))
-                    sel_wave_label = st.sidebar.selectbox("5. Wave (Score)", list(wave_map.keys()))
-                    selected_wave_id = wave_map[sel_wave_label]
-                    current_wave = wave_df[wave_df["wave_id"] == selected_wave_id].iloc[0]
+                    surfer_map = dict(zip(surfer_df["label"], surfer_df["heat_surfer_id"]))
+                    sel_surfer_label = st.sidebar.selectbox("4. Surfer", list(surfer_map.keys()))
+                    sel_heat_surfer_id = surfer_map[sel_surfer_label]
+
+                    # 5. Wave Filter (Showing Wave ID, Wave #, Score)
+                    wave_df = run_query("""
+                        SELECT wave_id, wave_number, score, priority_status, front_back_side, video_url, wave_timestamp_sec
+                        FROM wave_table
+                        WHERE heat_surfer_id = %s
+                        ORDER BY wave_number;
+                    """, (sel_heat_surfer_id,))
+
+                    if wave_df.empty:
+                        st.sidebar.info("No waves found for this surfer.")
+                        selected_wave_id = None
+                    else:
+                        wave_df["label"] = wave_df.apply(
+                            lambda
+                                r: f"Wave #{r['wave_number']} (Wave ID: {r['wave_id']}) — Score: {r['score'] if pd.notna(r['score']) else 'N/A'}",
+                            axis=1
+                        )
+                        wave_map = dict(zip(wave_df["label"], wave_df["wave_id"]))
+                        sel_wave_label = st.sidebar.selectbox("5. Wave (Score)", list(wave_map.keys()))
+                        selected_wave_id = wave_map[sel_wave_label]
+                        current_wave = wave_df[wave_df["wave_id"] == selected_wave_id].iloc[0]
 
 st.sidebar.divider()
 view_mode = st.sidebar.radio("App Mode", ["🎯 Notational Tagger", "📊 Audit Log & Export"])
