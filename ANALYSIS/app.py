@@ -10,12 +10,14 @@ st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
 
 
 # -------------------------------------------------------------
-# DATABASE CONNECTION & HELPERS
+# DATABASE CONNECTION & HELPERS (TRANSACTION-SAFE)
 # -------------------------------------------------------------
 @st.cache_resource
 def init_connection():
     try:
-        return psycopg2.connect(st.secrets["postgres"]["connection_string"])
+        conn = psycopg2.connect(st.secrets["postgres"]["connection_string"])
+        conn.autocommit = True  # Prevents InFailedSqlTransaction & table locks
+        return conn
     except Exception as e:
         st.error(f"Database Connection Error: {e}")
         st.stop()
@@ -23,8 +25,14 @@ def init_connection():
 
 def get_conn():
     conn = init_connection()
-    # Reconnect if connection was closed by pooler
     if conn.closed != 0:
+        st.cache_resource.clear()
+        conn = init_connection()
+    try:
+        if not conn.autocommit:
+            conn.rollback()
+            conn.autocommit = True
+    except Exception:
         st.cache_resource.clear()
         conn = init_connection()
     return conn
@@ -32,22 +40,30 @@ def get_conn():
 
 def run_query(query, params=None):
     conn = get_conn()
-    with conn.cursor() as cur:
-        cur.execute(query, params)
-        if cur.description:
-            data = cur.fetchall()
-            cols = [desc[0] for desc in cur.description]
-            return pd.DataFrame(data, columns=cols)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            if cur.description:
+                data = cur.fetchall()
+                cols = [desc[0] for desc in cur.description]
+                return pd.DataFrame(data, columns=cols)
+            return pd.DataFrame()
+    except psycopg2.Error as e:
+        conn.rollback()  # Resets connection state instantly if a query fails
+        st.error(f"SQL Query Error: {e.pgerror or e}")
         return pd.DataFrame()
 
 
 def execute_commit(query, params=None, fetch_one=False):
     conn = get_conn()
-    with conn.cursor() as cur:
-        cur.execute(query, params)
-        res = cur.fetchone()[0] if fetch_one else None
-        conn.commit()
-        return res
+    try:
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            return cur.fetchone()[0] if fetch_one else None
+    except psycopg2.Error as e:
+        conn.rollback()
+        st.error(f"SQL Write Error: {e.pgerror or e}")
+        return None
 
 
 # -------------------------------------------------------------
