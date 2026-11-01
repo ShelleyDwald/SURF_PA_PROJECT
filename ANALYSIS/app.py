@@ -11,6 +11,7 @@ import re
 # -------------------------------------------------------------
 def check_password():
     """Returns `True` if the user entered the correct password."""
+
     def password_entered():
         if st.session_state["password"] == st.secrets["app_password"]:
             st.session_state["password_correct"] = True
@@ -271,7 +272,6 @@ st.sidebar.markdown("##### 🎯 Wave Filter Criteria")
 only_counted = st.sidebar.checkbox("✅ Only Counted Waves (is_counted = TRUE)", value=False)
 only_with_ha_video = st.sidebar.checkbox("🎥 Only Waves with Heat Analyzer Video", value=False)
 
-# Build reusable SQL filter predicate for wave_table `w` and heat_surfer_table `hs`
 wave_filter_clauses = []
 if only_counted:
     wave_filter_clauses.append("w.is_counted IS TRUE")
@@ -393,9 +393,9 @@ else:
             selected_wave_id = None
         else:
             round_df["label"] = (
-                round_df["round_name"]
-                + round_df["round_division"].fillna("").apply(lambda x: f" ({x})" if x else "")
-                + " [Round ID: " + round_df["round_id"].astype(str) + "]"
+                    round_df["round_name"]
+                    + round_df["round_division"].fillna("").apply(lambda x: f" ({x})" if x else "")
+                    + " [Round ID: " + round_df["round_id"].astype(str) + "]"
             )
             round_map = dict(zip(round_df["label"], round_df["round_id"]))
             sel_round_label = st.sidebar.selectbox("2. Round", list(round_map.keys()))
@@ -430,9 +430,10 @@ else:
             else:
                 heat_df["label"] = heat_df.apply(
                     lambda r: (
-                        f"Heat {r['heat_number']}"
-                        + (f" ({r['heat_label']})" if pd.notna(r["heat_label"]) and str(r["heat_label"]).strip() else "")
-                        + f" [Heat ID: {r['heat_id']}]"
+                            f"Heat {r['heat_number']}"
+                            + (f" ({r['heat_label']})" if pd.notna(r["heat_label"]) and str(
+                        r["heat_label"]).strip() else "")
+                            + f" [Heat ID: {r['heat_id']}]"
                     ),
                     axis=1
                 )
@@ -462,9 +463,9 @@ else:
                     selected_wave_id = None
                 else:
                     surfer_df["label"] = (
-                        surfer_df["surfer_name"]
-                        + surfer_df["jersey_colour"].fillna("").apply(lambda x: f" [{x}]" if x else "")
-                        + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
+                            surfer_df["surfer_name"]
+                            + surfer_df["jersey_colour"].fillna("").apply(lambda x: f" [{x}]" if x else "")
+                            + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
                     )
                     surfer_map = dict(zip(surfer_df["label"], surfer_df["heat_surfer_id"]))
                     sel_surfer_label = st.sidebar.selectbox("4. Surfer", list(surfer_map.keys()))
@@ -511,10 +512,11 @@ else:
                     else:
                         wave_df["label"] = wave_df.apply(
                             lambda r: (
-                                f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
-                                f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
-                                + (" ⭐" if r.get("is_counted") else "")
-                                + (f" [{r['front_back_side']}]" if pd.notna(r.get("front_back_side")) and str(r.get("front_back_side")).strip() else "")
+                                    f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
+                                    f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
+                                    + (" ⭐" if r.get("is_counted") else "")
+                                    + (f" [{r['front_back_side']}]" if pd.notna(r.get("front_back_side")) and str(
+                                r.get("front_back_side")).strip() else "")
                             ),
                             axis=1
                         )
@@ -541,9 +543,7 @@ if view_mode == "🎯 Notational Tagger":
         st.session_state["scrub_time"] = wave_ts
         st.session_state["last_wave_id"] = selected_wave_id
 
-    # ---------------------------------------------------------
-    # TOP DESCRIPTION DISPLAY (WITH BRACKET_NAME & HEAT_LABEL)
-    # ---------------------------------------------------------
+    # Top Description Display
     bracket_disp = (
         str(current_wave["bracket_name"]).strip()
         if pd.notna(current_wave.get("bracket_name")) and str(current_wave.get("bracket_name")).strip()
@@ -567,9 +567,7 @@ if view_mode == "🎯 Notational Tagger":
         f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}`"
     )
 
-    # ---------------------------------------------------------
-    # HEADER METRICS BAR (INCLUDING FRONT_BACK_SIDE & COUNTED)
-    # ---------------------------------------------------------
+    # Header Metrics Bar
     fb_side = (
         str(current_wave["front_back_side"]).strip()
         if pd.notna(current_wave.get("front_back_side")) and str(current_wave.get("front_back_side")).strip()
@@ -588,7 +586,6 @@ if view_mode == "🎯 Notational Tagger":
 
     st.divider()
 
-    # Fetch active manoeuvres for this wave
     tags_df = run_query("""
         SELECT 
             manoeuvre_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
@@ -599,7 +596,6 @@ if view_mode == "🎯 Notational Tagger":
         ORDER BY tagged_at_sec ASC;
     """, (int(selected_wave_id),))
 
-    # Fetch WSL Heat Analyzer markers scoped to this heat & surfer (with fallback to matching video_url)
     wsl_markers_df = run_query("""
         SELECT
             ham.marker_id,
@@ -623,26 +619,24 @@ if view_mode == "🎯 Notational Tagger":
         str(video_url)
     ))
 
-    # Filter markers specific to this wave (matching score or within the wave's time window)
     wave_specific_markers_df = pd.DataFrame()
     if not wsl_markers_df.empty:
         score_match_mask = (
-            wsl_markers_df["score"].notna()
-            & pd.notna(current_wave["score"])
-            & (wsl_markers_df["score"].astype(float).round(2) == round(float(current_wave["score"]), 2))
-            & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
+                wsl_markers_df["score"].notna()
+                & pd.notna(current_wave["score"])
+                & (wsl_markers_df["score"].astype(float).round(2) == round(float(current_wave["score"]), 2))
+                & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
         )
         window_mask = (wsl_markers_df["marker_timestamp_sec"] >= wave_ts - 5) & (
-            wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35
+                wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35
         )
         wave_specific_markers_df = wsl_markers_df[score_match_mask | window_mask].copy()
         if wave_specific_markers_df.empty:
-            # Fallback to markers matching the wave's score in this heat for this surfer
             if pd.notna(current_wave["score"]):
                 wave_specific_markers_df = wsl_markers_df[
                     wsl_markers_df["score"].notna()
                     & (wsl_markers_df["score"].astype(float).round(2) == round(float(current_wave["score"]), 2))
-                ].copy()
+                    ].copy()
 
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
@@ -668,9 +662,9 @@ if view_mode == "🎯 Notational Tagger":
         with c_btn:
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button(
-                f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)",
-                use_container_width=True,
-                type="primary"
+                    f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)",
+                    use_container_width=True,
+                    type="primary"
             ):
                 new_tag_id = execute_commit("""
                     INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
@@ -708,16 +702,25 @@ if view_mode == "🎯 Notational Tagger":
                 st.session_state["scrub_time"] = st.session_state["scrub_time"] + 5.0
                 st.rerun()
 
-        with st.expander("⚙️ Edit Wave Video URL / Official Timestamp"):
-            with st.form("update_wave_video"):
+        # ---------------------------------------------------------
+        # UPDATED EXPANDER WITH DIRECTION (FRONT/BACK SIDE) SELECTOR
+        # ---------------------------------------------------------
+        with st.expander("⚙️ Edit Wave Details (Direction, URL, Timestamp)"):
+            with st.form("update_wave_details"):
+                fb_options = ["", "frontside", "backside"]
+                current_fb = str(current_wave.get("front_back_side") or "").strip().lower()
+                current_fb_idx = fb_options.index(current_fb) if current_fb in fb_options else 0
+
+                new_fb = st.selectbox("Direction (Frontside / Backside)", options=fb_options, index=current_fb_idx)
                 new_url = st.text_input("YouTube URL", value=video_url)
                 new_ts = st.number_input("Official Wave Timestamp (Seconds)", value=wave_ts, min_value=0.0, step=1.0)
-                if st.form_submit_button("Update Video Clip"):
+
+                if st.form_submit_button("Update Wave Details", type="primary"):
                     execute_commit(
-                        "UPDATE wave_table SET video_url = %s, wave_timestamp_sec = %s WHERE wave_id = %s;",
-                        (new_url, new_ts, int(selected_wave_id))
+                        "UPDATE wave_table SET front_back_side = %s, video_url = %s, wave_timestamp_sec = %s WHERE wave_id = %s;",
+                        (new_fb.strip() if new_fb else None, new_url, new_ts, int(selected_wave_id))
                     )
-                    st.success("Updated! Refreshing...")
+                    st.success("Wave details updated! Refreshing...")
                     st.rerun()
 
         # Timeline Visualizer
@@ -778,14 +781,11 @@ if view_mode == "🎯 Notational Tagger":
         )
         st.plotly_chart(fig, use_container_width=True)
 
-        # ---------------------------------------------------------
-        # NEW SECTION: ORDERED WAVE MARKER & MANOEUVRE DETAILS TABLE
-        # ---------------------------------------------------------
+        # Ordered Wave Marker & Manoeuvre Sequence Table
         st.subheader("📋 Wave Marker & Ordered Manoeuvre Sequence")
 
         sequence_rows = []
 
-        # 1. Include official WSL Wave Marker(s) for this wave (or synthetic Wave Start row if none in marker table)
         if not wave_specific_markers_df.empty:
             for _, mr in wave_specific_markers_df.iterrows():
                 m_ts = float(mr["marker_timestamp_sec"])
@@ -799,7 +799,8 @@ if view_mode == "🎯 Notational Tagger":
                     "Direction": fb_side,
                     "Score / Completion": f"{mr['score']} pts" if pd.notna(mr["score"]) else "—",
                     "Location": mr["heat_label"] or "—",
-                    "Specifics (Air / Barrel)": f"Bracket: {mr['bracket_name']}" if pd.notna(mr.get("bracket_name")) else "—",
+                    "Specifics (Air / Barrel)": f"Bracket: {mr['bracket_name']}" if pd.notna(
+                        mr.get("bracket_name")) else "—",
                 })
         else:
             sequence_rows.append({
@@ -815,7 +816,6 @@ if view_mode == "🎯 Notational Tagger":
                 "Specifics (Air / Barrel)": f"Bracket: {bracket_disp}",
             })
 
-        # 2. Include all active tagged manoeuvres in chronological order
         if not tags_df.empty:
             for idx, (_, tr) in enumerate(tags_df.iterrows(), start=1):
                 t_sec = float(tr["tagged_at_sec"]) if pd.notna(tr["tagged_at_sec"]) else wave_ts
@@ -955,20 +955,23 @@ if view_mode == "🎯 Notational Tagger":
                         aerial_grab = st.selectbox(
                             "Aerial Grab",
                             options=grab_opts,
-                            index=grab_opts.index(active_row["aerial_grab"]) if active_row["aerial_grab"] in grab_opts else 0
+                            index=grab_opts.index(active_row["aerial_grab"]) if active_row[
+                                                                                    "aerial_grab"] in grab_opts else 0
                         )
                     with ac2:
                         aerial_landing = st.selectbox(
                             "Aerial Landing",
                             options=land_opts,
-                            index=land_opts.index(active_row["aerial_landing"]) if active_row["aerial_landing"] in land_opts else 0
+                            index=land_opts.index(active_row["aerial_landing"]) if active_row[
+                                                                                       "aerial_landing"] in land_opts else 0
                         )
                 elif selected_category in ["tube", "barrel"]:
                     st.markdown("##### 🌊 Barrel Specifics")
                     barrel_exit = st.selectbox(
                         "Barrel Exit",
                         options=barrel_opts,
-                        index=barrel_opts.index(active_row["barrel_exit"]) if active_row["barrel_exit"] in barrel_opts else 0
+                        index=barrel_opts.index(active_row["barrel_exit"]) if active_row[
+                                                                                  "barrel_exit"] in barrel_opts else 0
                     )
 
                 btn_save, btn_delete = st.columns([2, 1])
