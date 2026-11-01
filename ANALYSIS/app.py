@@ -575,7 +575,6 @@ if view_mode == "🎯 Notational Tagger":
     )
     is_cnt_str = "Yes ⭐" if bool(current_wave.get("is_counted")) else "No"
 
-    # Priority display in metric bar
     prio_status_val = current_wave.get("priority_status")
     prio_disp = "Yes" if prio_status_val is True else ("No" if prio_status_val is False else "None")
 
@@ -707,7 +706,7 @@ if view_mode == "🎯 Notational Tagger":
                 st.rerun()
 
         # ---------------------------------------------------------
-        # UPDATED EXPANDER WITH DIRECTION & PRIORITY CONTROLS
+        # UPDATED EXPANDER WITH CACHE-CLEARING ON UPDATE
         # ---------------------------------------------------------
         with st.expander("⚙️ Edit Wave Details (Direction, Priority, URL, Timestamp)"):
             with st.form("update_wave_details"):
@@ -717,7 +716,6 @@ if view_mode == "🎯 Notational Tagger":
 
                 new_fb = st.selectbox("Direction (Frontside / Backside)", options=fb_options, index=current_fb_idx)
 
-                # Priority selector (Handles NULL / True / False)
                 prio_options = ["Unassigned (NULL)", "Yes (True)", "No (False)"]
                 curr_prio = current_wave.get("priority_status")
                 curr_prio_idx = 1 if curr_prio is True else (2 if curr_prio is False else 0)
@@ -733,6 +731,8 @@ if view_mode == "🎯 Notational Tagger":
                         "UPDATE wave_table SET front_back_side = %s, priority_status = %s, video_url = %s, wave_timestamp_sec = %s WHERE wave_id = %s;",
                         (new_fb.strip() if new_fb else None, db_prio, new_url, new_ts, int(selected_wave_id))
                     )
+                    # Clear query cache so top display and metrics bar update immediately
+                    st.cache_resource.clear()
                     st.success("Wave details updated! Refreshing...")
                     st.rerun()
 
@@ -1070,6 +1070,3 @@ elif view_mode == "📊 Audit Log & Export":
             ORDER BY m.saved_at DESC;
         """)
         st.dataframe(history_df, use_container_width=True)
-
-
-#update
