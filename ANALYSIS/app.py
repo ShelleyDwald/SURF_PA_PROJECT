@@ -8,16 +8,6 @@ import re
 # Page Configuration
 st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
 
-# Capture query params from the video player capture button
-query_params = st.query_params
-if "captured_scrub_time" in query_params:
-    try:
-        st.session_state["scrub_time"] = float(query_params["captured_scrub_time"])
-        st.query_params.clear()
-        st.rerun()
-    except ValueError:
-        pass
-
 
 # -------------------------------------------------------------
 # DATABASE CONNECTION & HELPERS (TRANSACTION-SAFE)
@@ -94,7 +84,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH API PLAY/PAUSE & CAPTURE
+# YOUTUBE EMBED HELPER WITH API PLAY/PAUSE & BIDIRECTIONAL CAPTURE
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -107,7 +97,7 @@ def render_interactive_youtube_player(url, start_sec):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
-        return
+        return None
 
     youtube_html = f"""
     <!DOCTYPE html>
@@ -213,17 +203,18 @@ def render_interactive_youtube_player(url, start_sec):
             function captureTime() {{
                 if (player && player.getCurrentTime) {{
                     var currentTime = player.getCurrentTime();
-                    // Reloads the parent Streamlit page passing the exact captured timestamp via query param
-                    const url = new URL(window.parent.location.href);
-                    url.searchParams.set('captured_scrub_time', currentTime);
-                    window.parent.location.href = url.href;
+                    // Send value back to Streamlit component bridge
+                    window.parent.postMessage({{
+                        type: 'streamlit:setComponentValue',
+                        value: currentTime
+                    }}, '*');
                 }}
             }}
         </script>
     </body>
     </html>
     """
-    components.html(youtube_html, height=450, scrolling=False)
+    return components.html(youtube_html, height=450, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -388,8 +379,11 @@ if view_mode == "🎯 Notational Tagger":
     with col_vid:
         st.subheader("📺 Interactive Video Player (Starts Paused)")
 
-        # Render the custom YouTube API player starting at active session state time
-        render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
+        # Render the custom YouTube API player and check if capture was clicked
+        captured_val = render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
+        if captured_val is not None:
+            st.session_state["scrub_time"] = float(captured_val)
+            st.rerun()
 
         # Quick Tagging Panel
         st.markdown("### ⚡ Quick Tagging Panel")
