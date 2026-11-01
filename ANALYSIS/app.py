@@ -575,13 +575,17 @@ if view_mode == "🎯 Notational Tagger":
     )
     is_cnt_str = "Yes ⭐" if bool(current_wave.get("is_counted")) else "No"
 
+    # Priority display in metric bar
+    prio_status_val = current_wave.get("priority_status")
+    prio_disp = "Yes" if prio_status_val is True else ("No" if prio_status_val is False else "None")
+
     m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
     m1.metric("Wave ID", f"#{selected_wave_id} (W{current_wave['wave_number']})")
     m2.metric("Wave Score", f"{current_wave['score']} pts" if pd.notna(current_wave["score"]) else "N/A")
     m3.metric("Direction", fb_side)
     m4.metric("Counted", is_cnt_str)
-    m5.metric("Wave Timestamp", format_mmss(wave_ts))
-    m6.metric("Priority", "Yes" if current_wave["priority_status"] else "No")
+    m5.metric("Priority", prio_disp)
+    m6.metric("Wave Timestamp", format_mmss(wave_ts))
     m7.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
 
     st.divider()
@@ -703,22 +707,31 @@ if view_mode == "🎯 Notational Tagger":
                 st.rerun()
 
         # ---------------------------------------------------------
-        # UPDATED EXPANDER WITH DIRECTION (FRONT/BACK SIDE) SELECTOR
+        # UPDATED EXPANDER WITH DIRECTION & PRIORITY CONTROLS
         # ---------------------------------------------------------
-        with st.expander("⚙️ Edit Wave Details (Direction, URL, Timestamp)"):
+        with st.expander("⚙️ Edit Wave Details (Direction, Priority, URL, Timestamp)"):
             with st.form("update_wave_details"):
                 fb_options = ["", "frontside", "backside"]
                 current_fb = str(current_wave.get("front_back_side") or "").strip().lower()
                 current_fb_idx = fb_options.index(current_fb) if current_fb in fb_options else 0
 
                 new_fb = st.selectbox("Direction (Frontside / Backside)", options=fb_options, index=current_fb_idx)
+
+                # Priority selector (Handles NULL / True / False)
+                prio_options = ["Unassigned (NULL)", "Yes (True)", "No (False)"]
+                curr_prio = current_wave.get("priority_status")
+                curr_prio_idx = 1 if curr_prio is True else (2 if curr_prio is False else 0)
+                new_prio_sel = st.selectbox("Priority Status", options=prio_options, index=curr_prio_idx)
+
                 new_url = st.text_input("YouTube URL", value=video_url)
                 new_ts = st.number_input("Official Wave Timestamp (Seconds)", value=wave_ts, min_value=0.0, step=1.0)
 
                 if st.form_submit_button("Update Wave Details", type="primary"):
+                    db_prio = True if new_prio_sel == "Yes (True)" else (
+                        False if new_prio_sel == "No (False)" else None)
                     execute_commit(
-                        "UPDATE wave_table SET front_back_side = %s, video_url = %s, wave_timestamp_sec = %s WHERE wave_id = %s;",
-                        (new_fb.strip() if new_fb else None, new_url, new_ts, int(selected_wave_id))
+                        "UPDATE wave_table SET front_back_side = %s, priority_status = %s, video_url = %s, wave_timestamp_sec = %s WHERE wave_id = %s;",
+                        (new_fb.strip() if new_fb else None, db_prio, new_url, new_ts, int(selected_wave_id))
                     )
                     st.success("Wave details updated! Refreshing...")
                     st.rerun()
@@ -1035,7 +1048,7 @@ elif view_mode == "📊 Audit Log & Export":
             SELECT c.competition_name, r.round_name, h.heat_number,
                    s.first_name || ' ' || s.last_name AS surfer,
                    w.wave_id, w.wave_number, w.score AS wave_score,
-                   w.front_back_side, w.is_counted,
+                   w.front_back_side, w.is_counted, w.priority_status,
                    v.tag_id, v.tagged_at_sec, v.manoeuvre_name, v.manoeuvre_category,
                    v.completion, v.location, v.aerial_grab, v.aerial_landing, v.barrel_exit, v.saved_at
             FROM vw_active_wave_manoeuvres v
