@@ -19,21 +19,18 @@ def check_password():
             st.session_state["password_correct"] = False
 
     if "password_correct" not in st.session_state:
-        # First run: Show input for password
         st.subheader("🔒 Restricted Access")
         st.text_input("Please enter the app password:", type="password", on_change=password_entered, key="password")
         return False
     elif not st.session_state["password_correct"]:
-        # Incorrect password entered
         st.subheader("🔒 Restricted Access")
         st.text_input("Please enter the app password:", type="password", on_change=password_entered, key="password")
         st.error("😕 Password incorrect. Please try again.")
         return False
     else:
-        # Correct password
         return True
 
-# Stop execution here if not authenticated
+
 if not check_password():
     st.stop()
 
@@ -48,7 +45,7 @@ st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
 def init_connection():
     try:
         conn = psycopg2.connect(st.secrets["postgres"]["connection_string"])
-        conn.autocommit = True  # Prevents InFailedSqlTransaction & table locks
+        conn.autocommit = True
         return conn
     except Exception as e:
         st.error(f"Database Connection Error: {e}")
@@ -81,7 +78,7 @@ def run_query(query, params=None):
                 return pd.DataFrame(data, columns=cols)
             return pd.DataFrame()
     except psycopg2.Error as e:
-        conn.rollback()  # Resets connection state instantly if a query fails
+        conn.rollback()
         st.error(f"SQL Query Error: {e.pgerror or e}")
         return pd.DataFrame()
 
@@ -121,7 +118,7 @@ def format_mmss(total_seconds):
 def extract_youtube_id(url):
     if not url:
         return None
-    match = re.search(r"(?:v=|\/)([0-9A-Za-z_-]{11}).*", url)
+    match = re.search(r"(?:v=|\/)([0-9A-Za-z_-]{11}).*", str(url))
     return match.group(1) if match else None
 
 
@@ -131,7 +128,6 @@ def render_interactive_youtube_player(url, start_sec):
         st.warning("No valid YouTube URL found for this wave.")
         return
 
-    # 1 second before the target timestamp (clamped at 0)
     jump_target_sec = max(0.0, float(start_sec) - 1.0)
 
     youtube_html = f"""
@@ -271,6 +267,40 @@ st.sidebar.title("🏄‍♂️ Wave Selector")
 
 advanced_id_mode = st.sidebar.checkbox("🔍 Advanced: Filter by Exact IDs", value=False)
 
+st.sidebar.markdown("##### 🎯 Wave Filter Criteria")
+only_counted = st.sidebar.checkbox("✅ Only Counted Waves (is_counted = TRUE)", value=False)
+only_with_ha_video = st.sidebar.checkbox("🎥 Only Waves with Heat Analyzer Video", value=False)
+
+# Build reusable SQL filter predicate for wave_table `w` and heat_surfer_table `hs`
+wave_filter_clauses = []
+if only_counted:
+    wave_filter_clauses.append("w.is_counted IS TRUE")
+if only_with_ha_video:
+    wave_filter_clauses.append("""
+        (
+            (w.video_url IS NOT NULL AND TRIM(w.video_url) <> '')
+            OR EXISTS (
+                SELECT 1 FROM public.heat_analyzer_marker_table ham
+                WHERE ham.heat_id = hs.heat_id
+                  AND ham.surfer_id = hs.surfer_id
+                  AND ham.video_url IS NOT NULL
+                  AND TRIM(ham.video_url) <> ''
+                  AND (
+                      ham.score IS NULL
+                      OR w.score IS NULL
+                      OR ROUND(ham.score::numeric, 2) = ROUND(w.score::numeric, 2)
+                  )
+            )
+        )
+    """)
+
+wave_filter_sql = ""
+if wave_filter_clauses:
+    wave_filter_sql = " AND " + " AND ".join(wave_filter_clauses)
+
+current_wave = None
+selected_wave_id = None
+
 if advanced_id_mode:
     st.sidebar.subheader("Direct ID Lookup")
     sel_comp_id = st.sidebar.number_input("Competition ID", min_value=1, step=1, value=1)
@@ -279,24 +309,64 @@ if advanced_id_mode:
     sel_heat_surfer_id = st.sidebar.number_input("Heat Surfer ID", min_value=1, step=1, value=1)
     selected_wave_id = st.sidebar.number_input("Wave ID", min_value=1, step=1, value=1)
 
-    wave_check = run_query("""
-        SELECT w.wave_id, w.wave_number, w.score, w.priority_status, w.front_back_side, w.video_url, w.wave_timestamp_sec
-        FROM wave_table w
-        WHERE w.wave_id = %s;
+    wave_check = run_query(f"""
+        SELECT
+            w.wave_id, w.wave_number, w.score, w.priority_status,
+            w.front_back_side, w.is_counted,
+            COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
+            COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
+            c.competition_id, c.competition_name, c.event_year, c.tour,
+            r.round_id, r.round_name, r.round_division,
+            h.heat_id, h.heat_number,
+            hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
+            s.first_name || ' ' || s.last_name AS surfer_name,
+            ham_meta.bracket_name, ham_meta.heat_label
+        FROM public.wave_table w
+        JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
+        JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
+        JOIN public.heat_table h ON hs.heat_id = h.heat_id
+        JOIN public.round_table r ON h.round_id = r.round_id
+        JOIN public.competition_table c ON r.competition_id = c.competition_id
+        LEFT JOIN LATERAL (
+            SELECT ham.bracket_name, ham.heat_label, ham.video_url, ham.marker_timestamp_sec
+            FROM public.heat_analyzer_marker_table ham
+            WHERE ham.heat_id = h.heat_id
+              AND (ham.surfer_id = s.surfer_id OR ham.surfer_id IS NULL)
+            ORDER BY
+                CASE WHEN ham.surfer_id = s.surfer_id AND ROUND(ham.score::numeric, 2) = ROUND(w.score::numeric, 2) THEN 0
+                     WHEN ham.surfer_id = s.surfer_id THEN 1
+                     ELSE 2
+                END,
+                ham.marker_id ASC
+            LIMIT 1
+        ) ham_meta ON TRUE
+        WHERE w.wave_id = %s {wave_filter_sql};
     """, (int(selected_wave_id),))
 
     if wave_check.empty:
-        st.warning(f"Wave ID {selected_wave_id} not found in database.")
+        st.warning(f"Wave ID {selected_wave_id} not found (or excluded by active filters).")
         current_wave = None
+        selected_wave_id = None
     else:
         current_wave = wave_check.iloc[0]
 
 else:
-    comp_df = run_query(
-        "SELECT competition_id, competition_name FROM competition_table ORDER BY competition_start_date DESC, competition_id DESC;")
+    comp_df = run_query(f"""
+        SELECT c.competition_id, c.competition_name, c.event_year, c.tour
+        FROM public.competition_table c
+        WHERE EXISTS (
+            SELECT 1
+            FROM public.round_table r
+            JOIN public.heat_table h ON h.round_id = r.round_id
+            JOIN public.heat_surfer_table hs ON hs.heat_id = h.heat_id
+            JOIN public.wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
+            WHERE r.competition_id = c.competition_id {wave_filter_sql}
+        )
+        ORDER BY c.competition_start_date DESC NULLS LAST, c.event_year DESC NULLS LAST, c.competition_id DESC;
+    """)
 
     if comp_df.empty:
-        st.sidebar.warning("No competitions in DB yet.")
+        st.sidebar.warning("No competitions match the selected filters.")
         selected_wave_id = None
     else:
         comp_df["label"] = comp_df["competition_name"] + " (ID: " + comp_df["competition_id"].astype(str) + ")"
@@ -304,72 +374,148 @@ else:
         sel_comp_label = st.sidebar.selectbox("1. Competition", list(comp_map.keys()))
         sel_comp_id = comp_map[sel_comp_label]
 
-        round_df = run_query(
-            "SELECT round_id, round_name, round_division FROM round_table WHERE competition_id = %s ORDER BY round_order, round_id;",
-            (sel_comp_id,)
-        )
+        round_df = run_query(f"""
+            SELECT r.round_id, r.round_name, r.round_division
+            FROM public.round_table r
+            WHERE r.competition_id = %s
+              AND EXISTS (
+                  SELECT 1
+                  FROM public.heat_table h
+                  JOIN public.heat_surfer_table hs ON hs.heat_id = h.heat_id
+                  JOIN public.wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
+                  WHERE h.round_id = r.round_id {wave_filter_sql}
+              )
+            ORDER BY r.round_order, r.round_id;
+        """, (sel_comp_id,))
+
         if round_df.empty:
-            st.sidebar.info("No rounds found for this competition.")
+            st.sidebar.info("No rounds match the selected filters for this competition.")
             selected_wave_id = None
         else:
             round_df["label"] = (
-                    round_df["round_name"]
-                    + round_df["round_division"].fillna("").apply(lambda x: f" ({x})" if x else "")
-                    + " [Round ID: " + round_df["round_id"].astype(str) + "]"
+                round_df["round_name"]
+                + round_df["round_division"].fillna("").apply(lambda x: f" ({x})" if x else "")
+                + " [Round ID: " + round_df["round_id"].astype(str) + "]"
             )
             round_map = dict(zip(round_df["label"], round_df["round_id"]))
             sel_round_label = st.sidebar.selectbox("2. Round", list(round_map.keys()))
             sel_round_id = round_map[sel_round_label]
 
-            heat_df = run_query(
-                "SELECT heat_id, heat_number FROM heat_table WHERE round_id = %s ORDER BY heat_number;",
-                (sel_round_id,)
-            )
+            heat_df = run_query(f"""
+                SELECT
+                    h.heat_id,
+                    h.heat_number,
+                    ham_h.bracket_name,
+                    ham_h.heat_label
+                FROM public.heat_table h
+                LEFT JOIN LATERAL (
+                    SELECT ham.bracket_name, ham.heat_label
+                    FROM public.heat_analyzer_marker_table ham
+                    WHERE ham.heat_id = h.heat_id
+                    LIMIT 1
+                ) ham_h ON TRUE
+                WHERE h.round_id = %s
+                  AND EXISTS (
+                      SELECT 1
+                      FROM public.heat_surfer_table hs
+                      JOIN public.wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
+                      WHERE hs.heat_id = h.heat_id {wave_filter_sql}
+                  )
+                ORDER BY h.heat_number;
+            """, (sel_round_id,))
+
             if heat_df.empty:
-                st.sidebar.info("No heats found for this round.")
+                st.sidebar.info("No heats match the selected filters for this round.")
                 selected_wave_id = None
             else:
-                heat_df["label"] = "Heat " + heat_df["heat_number"].astype(str) + " [Heat ID: " + heat_df[
-                    "heat_id"].astype(str) + "]"
+                heat_df["label"] = heat_df.apply(
+                    lambda r: (
+                        f"Heat {r['heat_number']}"
+                        + (f" ({r['heat_label']})" if pd.notna(r["heat_label"]) and str(r["heat_label"]).strip() else "")
+                        + f" [Heat ID: {r['heat_id']}]"
+                    ),
+                    axis=1
+                )
                 heat_map = dict(zip(heat_df["label"], heat_df["heat_id"]))
                 sel_heat_label = st.sidebar.selectbox("3. Heat", list(heat_map.keys()))
                 sel_heat_id = heat_map[sel_heat_label]
 
-                surfer_df = run_query("""
-                    SELECT hs.heat_surfer_id, hs.surfer_id, s.first_name || ' ' || s.last_name AS surfer_name, hs.jersey_colour
-                    FROM heat_surfer_table hs
-                    JOIN surfer_table s ON hs.surfer_id = s.surfer_id
+                surfer_df = run_query(f"""
+                    SELECT
+                        hs.heat_surfer_id,
+                        hs.surfer_id,
+                        s.first_name || ' ' || s.last_name AS surfer_name,
+                        hs.jersey_colour
+                    FROM public.heat_surfer_table hs
+                    JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
                     WHERE hs.heat_id = %s
+                      AND EXISTS (
+                          SELECT 1
+                          FROM public.wave_table w
+                          WHERE w.heat_surfer_id = hs.heat_surfer_id {wave_filter_sql}
+                      )
                     ORDER BY hs.place_in_heat NULLS LAST, surfer_name;
                 """, (sel_heat_id,))
 
                 if surfer_df.empty:
-                    st.sidebar.info("No surfers found in this heat.")
+                    st.sidebar.info("No surfers match the selected filters in this heat.")
                     selected_wave_id = None
                 else:
                     surfer_df["label"] = (
-                            surfer_df["surfer_name"]
-                            + surfer_df["jersey_colour"].fillna("").apply(lambda x: f" [{x}]" if x else "")
-                            + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
+                        surfer_df["surfer_name"]
+                        + surfer_df["jersey_colour"].fillna("").apply(lambda x: f" [{x}]" if x else "")
+                        + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
                     )
                     surfer_map = dict(zip(surfer_df["label"], surfer_df["heat_surfer_id"]))
                     sel_surfer_label = st.sidebar.selectbox("4. Surfer", list(surfer_map.keys()))
                     sel_heat_surfer_id = surfer_map[sel_surfer_label]
 
-                    wave_df = run_query("""
-                        SELECT wave_id, wave_number, score, priority_status, front_back_side, video_url, wave_timestamp_sec
-                        FROM wave_table
-                        WHERE heat_surfer_id = %s
-                        ORDER BY wave_number;
+                    wave_df = run_query(f"""
+                        SELECT
+                            w.wave_id, w.wave_number, w.score, w.priority_status,
+                            w.front_back_side, w.is_counted,
+                            COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
+                            COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
+                            c.competition_id, c.competition_name, c.event_year, c.tour,
+                            r.round_id, r.round_name, r.round_division,
+                            h.heat_id, h.heat_number,
+                            hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
+                            s.first_name || ' ' || s.last_name AS surfer_name,
+                            ham_meta.bracket_name, ham_meta.heat_label
+                        FROM public.wave_table w
+                        JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
+                        JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
+                        JOIN public.heat_table h ON hs.heat_id = h.heat_id
+                        JOIN public.round_table r ON h.round_id = r.round_id
+                        JOIN public.competition_table c ON r.competition_id = c.competition_id
+                        LEFT JOIN LATERAL (
+                            SELECT ham.bracket_name, ham.heat_label, ham.video_url, ham.marker_timestamp_sec
+                            FROM public.heat_analyzer_marker_table ham
+                            WHERE ham.heat_id = h.heat_id
+                              AND (ham.surfer_id = s.surfer_id OR ham.surfer_id IS NULL)
+                            ORDER BY
+                                CASE WHEN ham.surfer_id = s.surfer_id AND ROUND(ham.score::numeric, 2) = ROUND(w.score::numeric, 2) THEN 0
+                                     WHEN ham.surfer_id = s.surfer_id THEN 1
+                                     ELSE 2
+                                END,
+                                ham.marker_id ASC
+                            LIMIT 1
+                        ) ham_meta ON TRUE
+                        WHERE w.heat_surfer_id = %s {wave_filter_sql}
+                        ORDER BY w.wave_number;
                     """, (sel_heat_surfer_id,))
 
                     if wave_df.empty:
-                        st.sidebar.info("No waves found for this surfer.")
+                        st.sidebar.info("No waves match the selected filters for this surfer.")
                         selected_wave_id = None
                     else:
                         wave_df["label"] = wave_df.apply(
-                            lambda
-                                r: f"Wave #{r['wave_number']} (Wave ID: {r['wave_id']}) — Score: {r['score'] if pd.notna(r['score']) else 'N/A'}",
+                            lambda r: (
+                                f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
+                                f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
+                                + (" ⭐" if r.get("is_counted") else "")
+                                + (f" [{r['front_back_side']}]" if pd.notna(r.get("front_back_side")) and str(r.get("front_back_side")).strip() else "")
+                            ),
                             axis=1
                         )
                         wave_map = dict(zip(wave_df["label"], wave_df["wave_id"]))
@@ -384,26 +530,65 @@ view_mode = st.sidebar.radio("App Mode", ["🎯 Notational Tagger", "📊 Audit 
 # MODE 1: NOTATIONAL TAGGER
 # -------------------------------------------------------------
 if view_mode == "🎯 Notational Tagger":
-    if not selected_wave_id:
+    if not selected_wave_id or current_wave is None:
         st.info("👈 Select a Competition, Round, Heat, Surfer, and Wave from the left sidebar.")
         st.stop()
 
     wave_ts = float(current_wave["wave_timestamp_sec"]) if pd.notna(current_wave["wave_timestamp_sec"]) else 60.0
     video_url = current_wave["video_url"] if pd.notna(current_wave["video_url"]) else ""
 
-    # Initialize Session State
     if "scrub_time" not in st.session_state or st.session_state.get("last_wave_id") != selected_wave_id:
         st.session_state["scrub_time"] = wave_ts
         st.session_state["last_wave_id"] = selected_wave_id
 
-    # Header Metrics Bar
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Wave ID", f"#{selected_wave_id} (Wave {current_wave['wave_number']})")
-    m2.metric("Wave Score", f"{current_wave['score']} pts")
-    m3.metric("Wave Timestamp", format_mmss(wave_ts))
-    m4.metric("Priority", "Yes" if current_wave["priority_status"] else "No")
-    m5.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
+    # ---------------------------------------------------------
+    # TOP DESCRIPTION DISPLAY (WITH BRACKET_NAME & HEAT_LABEL)
+    # ---------------------------------------------------------
+    bracket_disp = (
+        str(current_wave["bracket_name"]).strip()
+        if pd.notna(current_wave.get("bracket_name")) and str(current_wave.get("bracket_name")).strip()
+        else str(current_wave.get("round_name", "N/A"))
+    )
+    heat_lbl_disp = (
+        str(current_wave["heat_label"]).strip()
+        if pd.notna(current_wave.get("heat_label")) and str(current_wave.get("heat_label")).strip()
+        else f"Heat {current_wave.get('heat_number', 'N/A')}"
+    )
+    jersey_disp = (
+        f" ({current_wave['jersey_colour']})"
+        if pd.notna(current_wave.get("jersey_colour")) and str(current_wave.get("jersey_colour")).strip()
+        else ""
+    )
 
+    st.markdown(
+        f"### 🏄 **{current_wave.get('competition_name', 'Competition')}**  \n"
+        f"**Bracket:** `{bracket_disp}` &nbsp;|&nbsp; "
+        f"**Heat Label:** `{heat_lbl_disp}` *(Round: {current_wave.get('round_name')}, Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
+        f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}`"
+    )
+
+    # ---------------------------------------------------------
+    # HEADER METRICS BAR (INCLUDING FRONT_BACK_SIDE & COUNTED)
+    # ---------------------------------------------------------
+    fb_side = (
+        str(current_wave["front_back_side"]).strip()
+        if pd.notna(current_wave.get("front_back_side")) and str(current_wave.get("front_back_side")).strip()
+        else "N/A"
+    )
+    is_cnt_str = "Yes ⭐" if bool(current_wave.get("is_counted")) else "No"
+
+    m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+    m1.metric("Wave ID", f"#{selected_wave_id} (W{current_wave['wave_number']})")
+    m2.metric("Wave Score", f"{current_wave['score']} pts" if pd.notna(current_wave["score"]) else "N/A")
+    m3.metric("Direction", fb_side)
+    m4.metric("Counted", is_cnt_str)
+    m5.metric("Wave Timestamp", format_mmss(wave_ts))
+    m6.metric("Priority", "Yes" if current_wave["priority_status"] else "No")
+    m7.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
+
+    st.divider()
+
+    # Fetch active manoeuvres for this wave
     tags_df = run_query("""
         SELECT 
             manoeuvre_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
@@ -414,22 +599,58 @@ if view_mode == "🎯 Notational Tagger":
         ORDER BY tagged_at_sec ASC;
     """, (int(selected_wave_id),))
 
+    # Fetch WSL Heat Analyzer markers scoped to this heat & surfer (with fallback to matching video_url)
     wsl_markers_df = run_query("""
-        SELECT ham.marker_timestamp_sec, ham.surfer_name, ham.marker_type, ham.score, ham.marker_css_class
-        FROM heat_analyzer_marker_table ham
-        JOIN wave_table w ON ham.youtube_id = w.video_url
-        WHERE w.wave_id = %s;
-    """, (int(selected_wave_id),))
+        SELECT
+            ham.marker_id,
+            ham.marker_timestamp_sec,
+            ham.surfer_name,
+            ham.marker_type,
+            ham.score,
+            ham.marker_css_class,
+            ham.bracket_name,
+            ham.heat_label,
+            ham.jersey_colour
+        FROM public.heat_analyzer_marker_table ham
+        WHERE (
+            (ham.heat_id = %s AND (ham.surfer_id = %s OR ham.surfer_id IS NULL))
+            OR (ham.heat_id IS NULL AND ham.video_url = %s)
+        )
+        ORDER BY ham.marker_timestamp_sec ASC;
+    """, (
+        int(current_wave["heat_id"]),
+        int(current_wave["surfer_id"]),
+        str(video_url)
+    ))
+
+    # Filter markers specific to this wave (matching score or within the wave's time window)
+    wave_specific_markers_df = pd.DataFrame()
+    if not wsl_markers_df.empty:
+        score_match_mask = (
+            wsl_markers_df["score"].notna()
+            & pd.notna(current_wave["score"])
+            & (wsl_markers_df["score"].astype(float).round(2) == round(float(current_wave["score"]), 2))
+            & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
+        )
+        window_mask = (wsl_markers_df["marker_timestamp_sec"] >= wave_ts - 5) & (
+            wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35
+        )
+        wave_specific_markers_df = wsl_markers_df[score_match_mask | window_mask].copy()
+        if wave_specific_markers_df.empty:
+            # Fallback to markers matching the wave's score in this heat for this surfer
+            if pd.notna(current_wave["score"]):
+                wave_specific_markers_df = wsl_markers_df[
+                    wsl_markers_df["score"].notna()
+                    & (wsl_markers_df["score"].astype(float).round(2) == round(float(current_wave["score"]), 2))
+                ].copy()
 
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
     with col_vid:
         st.subheader("📺 Interactive Video Player")
 
-        # Render player
         render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
 
-        # Quick Tagging Panel with Paste-ready Input
         st.markdown("### ⚡ Quick Tagging Panel *(Click 'Copy Current Time' above, then Paste here)*")
 
         c_input, c_btn = st.columns([1.3, 1.7])
@@ -446,7 +667,11 @@ if view_mode == "🎯 Notational Tagger":
 
         with c_btn:
             st.markdown("<br>", unsafe_allow_html=True)
-            if st.button(f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)", use_container_width=True, type="primary"):
+            if st.button(
+                f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)",
+                use_container_width=True,
+                type="primary"
+            ):
                 new_tag_id = execute_commit("""
                     INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
                     VALUES (%s, %s, NOW(), FALSE)
@@ -497,19 +722,24 @@ if view_mode == "🎯 Notational Tagger":
 
         # Timeline Visualizer
         st.subheader("⏱️ Wave Timeline & WSL Markers")
-        if not wsl_markers_df.empty:
+        markers_for_buttons = wave_specific_markers_df if not wave_specific_markers_df.empty else wsl_markers_df
+        if not markers_for_buttons.empty:
             st.markdown("**Jump Video to Official WSL Markers:**")
-            marker_cols = st.columns(min(len(wsl_markers_df), 4))
-            for idx, (_, r) in enumerate(wsl_markers_df.iterrows()):
+            marker_cols = st.columns(min(len(markers_for_buttons), 4))
+            for idx, (_, r) in enumerate(markers_for_buttons.iterrows()):
                 col_target = marker_cols[idx % len(marker_cols)]
                 with col_target:
-                    btn_label = f"{r['marker_type']} ({format_mmss(r['marker_timestamp_sec'])})"
+                    score_lbl = f" {r['score']}p" if pd.notna(r["score"]) else ""
+                    btn_label = f"{r['marker_type']}{score_lbl} ({format_mmss(r['marker_timestamp_sec'])})"
                     if st.button(btn_label, key=f"jump_wsl_{idx}_{r['marker_timestamp_sec']}"):
                         st.session_state["scrub_time"] = float(r["marker_timestamp_sec"])
                         st.rerun()
 
         clip_start = max(0.0, wave_ts - 1.0)
         clip_end = wave_ts + 30.0
+        if not tags_df.empty:
+            max_tag_sec = float(tags_df["tagged_at_sec"].max())
+            clip_end = max(clip_end, max_tag_sec + 3.0)
 
         fig = go.Figure()
         fig.add_trace(go.Scatter(
@@ -535,6 +765,10 @@ if view_mode == "🎯 Notational Tagger":
                 x=tags_df["tagged_at_sec"], y=[0] * len(tags_df),
                 mode="markers+text", marker=dict(size=16, color=colors, symbol="diamond"),
                 text=[f"#{i + 1}" for i in range(len(tags_df))], textposition="top center",
+                hovertext=[
+                    f"#{i + 1}: {r['manoeuvre_name'] or 'Unassigned'} ({r['completion'] or 'Pending'}) @ {format_mmss(r['tagged_at_sec'])}"
+                    for i, (_, r) in enumerate(tags_df.iterrows())
+                ],
                 hoverinfo="text", name="User Tags"
             ))
         fig.update_layout(
@@ -543,6 +777,71 @@ if view_mode == "🎯 Notational Tagger":
             yaxis=dict(visible=False, range=[-1, 1.5]), plot_bgcolor="rgba(0,0,0,0)", showlegend=False
         )
         st.plotly_chart(fig, use_container_width=True)
+
+        # ---------------------------------------------------------
+        # NEW SECTION: ORDERED WAVE MARKER & MANOEUVRE DETAILS TABLE
+        # ---------------------------------------------------------
+        st.subheader("📋 Wave Marker & Ordered Manoeuvre Sequence")
+
+        sequence_rows = []
+
+        # 1. Include official WSL Wave Marker(s) for this wave (or synthetic Wave Start row if none in marker table)
+        if not wave_specific_markers_df.empty:
+            for _, mr in wave_specific_markers_df.iterrows():
+                m_ts = float(mr["marker_timestamp_sec"])
+                sequence_rows.append({
+                    "Order": "🌊 WSL Marker",
+                    "Timestamp": format_mmss(m_ts),
+                    "Time (s)": round(m_ts, 1),
+                    "Rel. to Wave (s)": f"{m_ts - wave_ts:+.1f}s",
+                    "Event / Manoeuvre": f"WSL {mr['marker_type']}",
+                    "Category": "Official Marker",
+                    "Direction": fb_side,
+                    "Score / Completion": f"{mr['score']} pts" if pd.notna(mr["score"]) else "—",
+                    "Location": mr["heat_label"] or "—",
+                    "Specifics (Air / Barrel)": f"Bracket: {mr['bracket_name']}" if pd.notna(mr.get("bracket_name")) else "—",
+                })
+        else:
+            sequence_rows.append({
+                "Order": "🌊 Wave Start",
+                "Timestamp": format_mmss(wave_ts),
+                "Time (s)": round(wave_ts, 1),
+                "Rel. to Wave (s)": "+0.0s",
+                "Event / Manoeuvre": f"Wave #{current_wave['wave_number']} Start",
+                "Category": "Official Wave",
+                "Direction": fb_side,
+                "Score / Completion": f"{current_wave['score']} pts" if pd.notna(current_wave["score"]) else "—",
+                "Location": heat_lbl_disp,
+                "Specifics (Air / Barrel)": f"Bracket: {bracket_disp}",
+            })
+
+        # 2. Include all active tagged manoeuvres in chronological order
+        if not tags_df.empty:
+            for idx, (_, tr) in enumerate(tags_df.iterrows(), start=1):
+                t_sec = float(tr["tagged_at_sec"]) if pd.notna(tr["tagged_at_sec"]) else wave_ts
+                spec_parts = []
+                if pd.notna(tr.get("aerial_grab")) and str(tr["aerial_grab"]).strip():
+                    spec_parts.append(f"Grab: {tr['aerial_grab']}")
+                if pd.notna(tr.get("aerial_landing")) and str(tr["aerial_landing"]).strip():
+                    spec_parts.append(f"Land: {tr['aerial_landing']}")
+                if pd.notna(tr.get("barrel_exit")) and str(tr["barrel_exit"]).strip():
+                    spec_parts.append(f"Exit: {tr['barrel_exit']}")
+
+                sequence_rows.append({
+                    "Order": f"Manoeuvre #{idx}",
+                    "Timestamp": format_mmss(t_sec),
+                    "Time (s)": round(t_sec, 1),
+                    "Rel. to Wave (s)": f"{t_sec - wave_ts:+.1f}s",
+                    "Event / Manoeuvre": tr["manoeuvre_name"] if pd.notna(tr["manoeuvre_name"]) else "⚠️ Unassigned",
+                    "Category": tr["manoeuvre_category"] if pd.notna(tr["manoeuvre_category"]) else "—",
+                    "Direction": fb_side,
+                    "Score / Completion": tr["completion"] if pd.notna(tr["completion"]) else "Pending",
+                    "Location": tr["location"] if pd.notna(tr["location"]) else "—",
+                    "Specifics (Air / Barrel)": " | ".join(spec_parts) if spec_parts else "—",
+                })
+
+        seq_df = pd.DataFrame(sequence_rows).sort_values(by="Time (s)", ascending=True).reset_index(drop=True)
+        st.dataframe(seq_df, use_container_width=True, hide_index=True)
 
     # ---------------------------------------------------------
     # RIGHT COLUMN: TAG LIST & ATTRIBUTE EDITOR
@@ -581,10 +880,12 @@ if view_mode == "🎯 Notational Tagger":
                 st.rerun()
 
             st.caption(
-                f"**Tag UUID:** `{active_tag_id}`  |  **Saved At:** `{active_row['saved_at'].strftime('%H:%M:%S')}`")
+                f"**Tag UUID:** `{active_tag_id}`  |  **Saved At:** `{active_row['saved_at'].strftime('%H:%M:%S')}`"
+            )
 
             m_types_df = run_query(
-                "SELECT manoeuvre_type_id, name, category FROM manoeuvre_type_table ORDER BY category, name;")
+                "SELECT manoeuvre_type_id, name, category FROM manoeuvre_type_table ORDER BY category, name;"
+            )
             m_types_df["label"] = m_types_df["name"] + " (" + m_types_df["category"] + ")"
             type_options = ["➕ Add New Manoeuvre Type..."] + list(m_types_df["label"])
 
@@ -629,13 +930,17 @@ if view_mode == "🎯 Notational Tagger":
                 loc_opts = ["", "pocket", "lip", "shoulder", "close-out"]
 
                 with c1:
-                    completion = st.selectbox("Completion", options=comp_opts,
-                                              index=comp_opts.index(active_row["completion"]) if active_row[
-                                                                                                     "completion"] in comp_opts else 0)
+                    completion = st.selectbox(
+                        "Completion",
+                        options=comp_opts,
+                        index=comp_opts.index(active_row["completion"]) if active_row["completion"] in comp_opts else 0
+                    )
                 with c2:
-                    location = st.selectbox("Wave Location", options=loc_opts,
-                                            index=loc_opts.index(active_row["location"]) if active_row[
-                                                                                                "location"] in loc_opts else 0)
+                    location = st.selectbox(
+                        "Wave Location",
+                        options=loc_opts,
+                        index=loc_opts.index(active_row["location"]) if active_row["location"] in loc_opts else 0
+                    )
 
                 grab_opts = ["", "no grab", "frontside/indy", "slob", "lien", "mute", "stale"]
                 land_opts = ["", "lip", "whitewash", "mid-face", "flats"]
@@ -647,21 +952,30 @@ if view_mode == "🎯 Notational Tagger":
                     st.markdown("##### ✈️ Aerial Specifics")
                     ac1, ac2 = st.columns(2)
                     with ac1:
-                        aerial_grab = st.selectbox("Aerial Grab", options=grab_opts,
-                                                   index=grab_opts.index(active_row["aerial_grab"]) if active_row[
-                                                                                                           "aerial_grab"] in grab_opts else 0)
+                        aerial_grab = st.selectbox(
+                            "Aerial Grab",
+                            options=grab_opts,
+                            index=grab_opts.index(active_row["aerial_grab"]) if active_row["aerial_grab"] in grab_opts else 0
+                        )
                     with ac2:
-                        aerial_landing = st.selectbox("Aerial Landing", options=land_opts, index=0)
+                        aerial_landing = st.selectbox(
+                            "Aerial Landing",
+                            options=land_opts,
+                            index=land_opts.index(active_row["aerial_landing"]) if active_row["aerial_landing"] in land_opts else 0
+                        )
                 elif selected_category in ["tube", "barrel"]:
                     st.markdown("##### 🌊 Barrel Specifics")
-                    barrel_exit = st.selectbox("Barrel Exit", options=barrel_opts,
-                                               index=barrel_opts.index(active_row["barrel_exit"]) if active_row[
-                                                                                                         "barrel_exit"] in barrel_opts else 0)
+                    barrel_exit = st.selectbox(
+                        "Barrel Exit",
+                        options=barrel_opts,
+                        index=barrel_opts.index(active_row["barrel_exit"]) if active_row["barrel_exit"] in barrel_opts else 0
+                    )
 
                 btn_save, btn_delete = st.columns([2, 1])
                 with btn_save:
-                    save_clicked = st.form_submit_button("💾 Save Manoeuvre Version", type="primary",
-                                                         use_container_width=True)
+                    save_clicked = st.form_submit_button(
+                        "💾 Save Manoeuvre Version", type="primary", use_container_width=True
+                    )
                 with btn_delete:
                     delete_clicked = st.form_submit_button("🗑️ Delete Tag", use_container_width=True)
 
@@ -718,8 +1032,9 @@ elif view_mode == "📊 Audit Log & Export":
             SELECT c.competition_name, r.round_name, h.heat_number,
                    s.first_name || ' ' || s.last_name AS surfer,
                    w.wave_id, w.wave_number, w.score AS wave_score,
+                   w.front_back_side, w.is_counted,
                    v.tag_id, v.tagged_at_sec, v.manoeuvre_name, v.manoeuvre_category,
-                   v.completion, v.location, v.saved_at
+                   v.completion, v.location, v.aerial_grab, v.aerial_landing, v.barrel_exit, v.saved_at
             FROM vw_active_wave_manoeuvres v
             JOIN wave_table w ON v.wave_id = w.wave_id
             JOIN heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
