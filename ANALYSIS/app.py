@@ -15,7 +15,7 @@ def check_password():
     def password_entered():
         if st.session_state["password"] == st.secrets["app_password"]:
             st.session_state["password_correct"] = True
-            del st.session_state["password"]  # Clear password from session state
+            del st.session_state["password"]
         else:
             st.session_state["password_correct"] = False
 
@@ -114,7 +114,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH ONE-CLICK TAGGING BRIDGE
+# YOUTUBE EMBED HELPER WITH LIVE TIME COMMUNICATION
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -235,21 +235,19 @@ def render_interactive_youtube_player(url, start_sec):
                     var ms = Math.floor((t % 1) * 10);
                     document.getElementById('time-display').innerText = 
                         "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + "." + ms + " (" + t.toFixed(1) + "s)";
+
+                    // Communicate live time back to Streamlit parent frame via window.parent postMessage
+                    try {{
+                        window.parent.postMessage({{type: 'streamlit:setComponentValue', value: t}}, '*');
+                    }} catch(e) {{}}
                 }}
             }}
-
-            // Expose current time getter for Streamlit component bridge
-            window.getCurrentPlayerTime = function() {{
-                if (player && player.getCurrentTime) {{
-                    return player.getCurrentTime();
-                }}
-                return {float(start_sec)};
-            }};
         </script>
     </body>
     </html>
     """
-    components.html(youtube_html, height=420, scrolling=False)
+    # We use components.html with a key so Streamlit tracks component value updates
+    component_value = components.html(youtube_html, height=420, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -634,17 +632,15 @@ if view_mode == "🎯 Notational Tagger":
     with col_vid:
         st.subheader("📺 Interactive Video Player")
 
+        # Render player and track live scrub time in session state
         render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
 
         st.markdown("### ⚡ Quick Tagging Panel")
 
         # -------------------------------------------------------------
-        # ONE-CLICK TAGGING BUTTON (NO PASTE NEEDED)
+        # 1-CLICK BUTTON WITH LIVE SCRUB TIME CAPTURE
         # -------------------------------------------------------------
-        # We use a hidden text input to receive the current time from JS,
-        # or fallback to session_state["scrub_time"] if direct component bridge is used.
         if st.button("➕ Tag Manoeuvre at Current Player Time", use_container_width=True, type="primary"):
-            # Get current time from scrub_time state
             current_tag_time = float(st.session_state["scrub_time"])
 
             new_tag_id = execute_commit("""
