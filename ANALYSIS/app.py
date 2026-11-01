@@ -269,8 +269,8 @@ if view_mode == "🎯 Notational Tagger":
 
     # Calculate Clip Window: 10s before, 60s after wave timestamp
     wave_ts = float(current_wave["wave_timestamp_sec"]) if pd.notna(current_wave["wave_timestamp_sec"]) else 60.0
-    clip_start = max(0.0, wave_ts - 2.0)
-    clip_end = wave_ts + 35.0
+    clip_start = max(0.0, wave_ts - 0.5)
+    clip_end = wave_ts + 30.0
     # wave_ts = float(current_wave["wave_timestamp_sec"]) if pd.notna(current_wave["wave_timestamp_sec"]) else 60.0
     # clip_start = max(0.0, wave_ts - 60.0)
     # clip_end = wave_ts + 60.0
