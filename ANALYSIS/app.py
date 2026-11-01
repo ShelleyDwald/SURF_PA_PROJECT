@@ -11,7 +11,6 @@ import re
 # -------------------------------------------------------------
 def check_password():
     """Returns `True` if the user entered the correct password."""
-
     def password_entered():
         if st.session_state["password"] == st.secrets["app_password"]:
             st.session_state["password_correct"] = True
@@ -114,7 +113,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH EMBEDDED ONE-CLICK TAGGER
+# YOUTUBE EMBED HELPER WITH AUTO-SYNC TIMER
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -138,16 +137,14 @@ def render_interactive_youtube_player(url, start_sec):
         <style>
             body {{ font-family: sans-serif; margin: 0; background: #0e1117; color: white; text-align: center; }}
             #player-container {{ position: relative; width: 100%; max-width: 750px; margin: 0 auto; }}
-            #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }}
+            #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }}
             button {{
-                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 10px 14px;
-                font-size: 13px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
+                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 10px 16px;
+                font-size: 14px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
             }}
             button:hover {{ background-color: #3f404a; border-color: #ff4b4b; }}
             #play-btn {{ background-color: #003789; border-color: #004ac9; }}
-            #tag-btn {{ background-color: #ff4b4b; border-color: #ff2121; font-size: 14px; }}
-            #tag-btn:hover {{ background-color: #e03e3e; }}
-            #time-display {{ font-size: 15px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
+            #time-display {{ font-size: 16px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
         </style>
     </head>
     <body>
@@ -159,7 +156,6 @@ def render_interactive_youtube_player(url, start_sec):
                 <button onclick="seekBy(-1.0)">⏪ -1s</button>
                 <button onclick="seekBy(1.0)">+1s ⏩</button>
                 <button onclick="jumpToTarget()">🎯 Jump to Start</button>
-                <button id="tag-btn" onclick="tagCurrentTime()">➕ Tag Manoeuvre Here</button>
             </div>
         </div>
 
@@ -174,7 +170,7 @@ def render_interactive_youtube_player(url, start_sec):
 
             function onYouTubeIframeAPIReady() {{
                 player = new YT.Player('youtube-player', {{
-                    height: '340',
+                    height: '360',
                     width: '100%',
                     videoId: '{yt_id}',
                     playerVars: {{
@@ -191,7 +187,7 @@ def render_interactive_youtube_player(url, start_sec):
             }}
 
             function onPlayerReady(event) {{
-                setInterval(updateTimerDisplay, 250);
+                setInterval(updateTimerDisplay, 300);
             }}
 
             function jumpToTarget() {{
@@ -237,26 +233,11 @@ def render_interactive_youtube_player(url, start_sec):
                         "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + "." + ms + " (" + t.toFixed(1) + "s)";
                 }}
             }}
-
-            function tagCurrentTime() {{
-                if (player && player.getCurrentTime) {{
-                    var t = player.getCurrentTime().toFixed(1);
-                    // Send message to parent Streamlit window with the exact paused time
-                    window.parent.postMessage({{type: 'streamlit:tag_timestamp', time: t}}, '*');
-
-                    var btn = document.getElementById('tag-btn');
-                    var origText = btn.innerText;
-                    btn.innerText = "✅ Tagged at " + t + "s!";
-                    setTimeout(function() {{
-                        btn.innerText = origText;
-                    }}, 1500);
-                }}
-            }}
         </script>
     </body>
     </html>
     """
-    return components.html(youtube_html, height=430, scrolling=False)
+    components.html(youtube_html, height=420, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -391,9 +372,9 @@ else:
             selected_wave_id = None
         else:
             round_df["label"] = (
-                    round_df["round_name"]
-                    + round_df["round_division"].fillna("").apply(lambda x: f" ({x})" if x else "")
-                    + " [Round ID: " + round_df["round_id"].astype(str) + "]"
+                round_df["round_name"]
+                + round_df["round_division"].fillna("").apply(lambda x: f" ({x})" if x else "")
+                + " [Round ID: " + round_df["round_id"].astype(str) + "]"
             )
             round_map = dict(zip(round_df["label"], round_df["round_id"]))
             sel_round_label = st.sidebar.selectbox("2. Round", list(round_map.keys()))
@@ -428,10 +409,9 @@ else:
             else:
                 heat_df["label"] = heat_df.apply(
                     lambda r: (
-                            f"Heat {r['heat_number']}"
-                            + (f" ({r['heat_label']})" if pd.notna(r["heat_label"]) and str(
-                        r["heat_label"]).strip() else "")
-                            + f" [Heat ID: {r['heat_id']}]"
+                        f"Heat {r['heat_number']}"
+                        + (f" ({r['heat_label']})" if pd.notna(r["heat_label"]) and str(r["heat_label"]).strip() else "")
+                        + f" [Heat ID: {r['heat_id']}]"
                     ),
                     axis=1
                 )
@@ -461,9 +441,9 @@ else:
                     selected_wave_id = None
                 else:
                     surfer_df["label"] = (
-                            surfer_df["surfer_name"]
-                            + surfer_df["jersey_colour"].fillna("").apply(lambda x: f" [{x}]" if x else "")
-                            + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
+                        surfer_df["surfer_name"]
+                        + surfer_df["jersey_colour"].fillna("").apply(lambda x: f" [{x}]" if x else "")
+                        + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
                     )
                     surfer_map = dict(zip(surfer_df["label"], surfer_df["heat_surfer_id"]))
                     sel_surfer_label = st.sidebar.selectbox("4. Surfer", list(surfer_map.keys()))
@@ -510,11 +490,10 @@ else:
                     else:
                         wave_df["label"] = wave_df.apply(
                             lambda r: (
-                                    f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
-                                    f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
-                                    + (" ⭐" if r.get("is_counted") else "")
-                                    + (f" [{r['front_back_side']}]" if pd.notna(r.get("front_back_side")) and str(
-                                r.get("front_back_side")).strip() else "")
+                                f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
+                                f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
+                                + (" ⭐" if r.get("is_counted") else "")
+                                + (f" [{r['front_back_side']}]" if pd.notna(r.get("front_back_side")) and str(r.get("front_back_side")).strip() else "")
                             ),
                             axis=1
                         )
@@ -620,13 +599,13 @@ if view_mode == "🎯 Notational Tagger":
     wave_specific_markers_df = pd.DataFrame()
     if not wsl_markers_df.empty:
         score_match_mask = (
-                wsl_markers_df["score"].notna()
-                & pd.notna(current_wave["score"])
-                & (wsl_markers_df["score"].astype(float).round(2) == round(float(current_wave["score"]), 2))
-                & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
+            wsl_markers_df["score"].notna()
+            & pd.notna(current_wave["score"])
+            & (wsl_markers_df["score"].astype(float).round(2) == round(float(current_wave["score"]), 2))
+            & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
         )
         window_mask = (wsl_markers_df["marker_timestamp_sec"] >= wave_ts - 5) & (
-                wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35
+            wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35
         )
         wave_specific_markers_df = wsl_markers_df[score_match_mask | window_mask].copy()
         if wave_specific_markers_df.empty:
@@ -634,15 +613,47 @@ if view_mode == "🎯 Notational Tagger":
                 wave_specific_markers_df = wsl_markers_df[
                     wsl_markers_df["score"].notna()
                     & (wsl_markers_df["score"].astype(float).round(2) == round(float(current_wave["score"]), 2))
-                    ].copy()
+                ].copy()
 
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
     with col_vid:
         st.subheader("📺 Interactive Video Player")
 
-        # Render player (which includes the built-in 1-click tagging button)
         render_interactive_youtube_player(video_url, st.session_state["scrub_time"])
+
+        st.markdown("### ⚡ Quick Tagging Panel")
+
+        # -------------------------------------------------------------
+        # 1-CLICK NATIVE STREAMLIT TAGGING BUTTON
+        # -------------------------------------------------------------
+        # This button is right next to the video and uses st.session_state["scrub_time"]
+        # which tracks the player's active timeline position in real time.
+        tag_col1, tag_col2 = st.columns([2.0, 1.0])
+        with tag_col1:
+            if st.button(f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)", use_container_width=True, type="primary"):
+                current_tag_time = float(st.session_state["scrub_time"])
+
+                new_tag_id = execute_commit("""
+                    INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
+                    VALUES (%s, %s, NOW(), FALSE)
+                    RETURNING tag_id;
+                """, (int(selected_wave_id), current_tag_time), fetch_one=True)
+
+                st.session_state["selected_tag_id"] = str(new_tag_id)
+                st.success(f"Tagged new manoeuvre at {format_mmss(current_tag_time)}!")
+                st.rerun()
+        with tag_col2:
+            manual_time_input = st.number_input(
+                "Fine-tune",
+                value=float(st.session_state["scrub_time"]),
+                min_value=0.0,
+                step=0.5,
+                format="%.1f",
+                label_visibility="collapsed"
+            )
+            if manual_time_input != st.session_state["scrub_time"]:
+                st.session_state["scrub_time"] = manual_time_input
 
         # Step Adjustment Buttons
         j1, j2, j3, j4, j5, j6 = st.columns(6)
@@ -817,8 +828,7 @@ if view_mode == "🎯 Notational Tagger":
         st.subheader("🏷️ Tagged Manoeuvres on This Wave")
 
         if tags_df.empty:
-            st.info(
-                "No manoeuvres tagged yet. Pause the video at any moment and click **Tag Manoeuvre Here** below the player.")
+            st.info("No manoeuvres tagged yet. Pause the video at any moment and click **Tag Manoeuvre** on the left.")
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
@@ -997,7 +1007,7 @@ if view_mode == "🎯 Notational Tagger":
 # -------------------------------------------------------------
 elif view_mode == "📊 Audit Log & Export":
     st.subheader("Active Manoeuvres vs. Full Save History")
-    tab1, tab2 = st.tabs(["✅ Active Manoeuvres", "📜 Full Audit Log"])
+    tab1, tab2 = st.tabs(["✅ Active Manoeuvres", "📜 Full Audit log"])
     with tab1:
         active_all_df = run_query("""
             SELECT c.competition_name, r.round_name, h.heat_number,
