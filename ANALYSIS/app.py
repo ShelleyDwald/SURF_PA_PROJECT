@@ -1,9 +1,11 @@
+import json
 import re
 import pandas as pd
 import plotly.graph_objects as go
 import psycopg2
 import streamlit as st
 import streamlit.components.v1 as components
+
 
 # -------------------------------------------------------------
 # PASSWORD PROTECTION GATE
@@ -125,7 +127,7 @@ def format_mmss(total_seconds):
 
 
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH CLIPBOARD COPY
+# YOUTUBE EMBED HELPER WITH EMBEDDED PLOTLY TIMELINE
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -134,7 +136,9 @@ def extract_youtube_id(url):
     return match.group(1) if match else None
 
 
-def render_interactive_youtube_player(url, start_sec):
+def render_interactive_youtube_player_with_timeline(
+        url, start_sec, tags_df, wsl_markers_df, wave_score
+):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
@@ -142,40 +146,85 @@ def render_interactive_youtube_player(url, start_sec):
 
     jump_target_sec = max(0.0, float(start_sec) - 1.0)
 
+    # Prepare data for JavaScript
+    wsl_data = []
+    if not wsl_markers_df.empty:
+        for _, r in wsl_markers_df.iterrows():
+            wsl_data.append(
+                {
+                    "time": float(r["marker_timestamp_sec"]),
+                    "label": f"WSL {r['marker_type']} ({r['score']}p)"
+                    if pd.notna(r["score"])
+                    else f"WSL {r['marker_type']}",
+                    "type": "wsl",
+                }
+            )
+
+    tag_data = []
+    if not tags_df.empty:
+        for i, (_, r) in enumerate(tags_df.iterrows()):
+            tag_data.append(
+                {
+                    "time": float(r["tagged_at_sec"]),
+                    "label": f"#{i + 1}: {r['manoeuvre_name'] or 'Unassigned'} ({r['completion'] or 'Pending'})",
+                    "color": (
+                        "#2ECC71"
+                        if r["completion"] == "complete"
+                        else (
+                            "#E74C3C"
+                            if r["completion"] == "incomplete"
+                            else "#F39C12"
+                        )
+                    ),
+                    "type": "tag",
+                }
+            )
+
+    wsl_json = json.dumps(wsl_data)
+    tag_json = json.dumps(tag_data)
+
     youtube_html = f"""
     <!DOCTYPE html>
     <html>
     <head>
+        <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
         <style>
             body {{ font-family: sans-serif; margin: 0; background: #0e1117; color: white; text-align: center; }}
             #player-container {{ position: relative; width: 100%; max-width: 750px; margin: 0 auto; }}
             #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }}
             button {{
-                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 10px 16px;
-                font-size: 14px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
+                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 8px 14px;
+                font-size: 13px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
             }}
             button:hover {{ background-color: #3f404a; border-color: #ff4b4b; }}
             #play-btn {{ background-color: #003789; border-color: #004ac9; }}
             #capture-btn {{ background-color: #ff4b4b; border-color: #ff2121; }}
-            #time-display {{ font-size: 16px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
+            #time-display {{ font-size: 15px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
+            #timeline-plot {{ width: 100%; height: 120px; margin-top: 10px; cursor: pointer; }}
         </style>
     </head>
     <body>
         <div id="player-container">
             <div id="time-display">▶ Player Ready</div>
             <div id="youtube-player"></div>
+
+            <div id="timeline-plot"></div>
+
             <div id="controls">
                 <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
                 <button onclick="seekBy(-1.0)">⏪ -1s</button>
                 <button onclick="seekBy(1.0)">+1s ⏩</button>
                 <button id="capture-btn" onclick="captureTimeToClipboard()">📍 Copy Current Time</button>
-                <button onclick="jumpToTarget()">🎯 Jump to {float(jump_target_sec):.1f}s</button>
+                <button onclick="jumpToTarget()">🎯 Wave Start ({float(jump_target_sec):.1f}s)</button>
             </div>
         </div>
 
         <script>
             var player;
             var targetSec = {float(jump_target_sec)};
+            var waveStartSec = {float(start_sec)};
+            var wslMarkers = {wsl_json};
+            var userTags = {tag_json};
             var isPlaying = false;
 
             var tag = document.createElement('script');
@@ -185,7 +234,7 @@ def render_interactive_youtube_player(url, start_sec):
 
             function onYouTubeIframeAPIReady() {{
                 player = new YT.Player('youtube-player', {{
-                    height: '360',
+                    height: '340',
                     width: '100%',
                     videoId: '{yt_id}',
                     playerVars: {{
@@ -203,6 +252,91 @@ def render_interactive_youtube_player(url, start_sec):
 
             function onPlayerReady(event) {{
                 setInterval(updateTimerDisplay, 300);
+                buildTimeline();
+            }}
+
+            function buildTimeline() {{
+                var clipStart = Math.max(0, waveStartSec - 1.0);
+                var clipEnd = waveStartSec + 30.0;
+
+                if (userTags.length > 0) {{
+                    var maxTag = Math.max(...userTags.map(t => t.time));
+                    if (maxTag > clipEnd) clipEnd = maxTag + 3.0;
+                }}
+
+                var lineTrace = {{
+                    x: [clipStart, clipEnd],
+                    y: [0, 0],
+                    mode: 'lines',
+                    line: {{ color: '#B8DDE1', width: 5 }},
+                    hoverinfo: 'skip',
+                    showlegend: false
+                }};
+
+                var waveStartTrace = {{
+                    x: [waveStartSec],
+                    y: [0],
+                    mode: 'markers',
+                    marker: {{ size: 14, color: '#003789', symbol: 'line-ns-open' }},
+                    text: ["Wave Start"],
+                    hoverinfo: 'text',
+                    showlegend: false
+                }};
+
+                var wslTrace = {{
+                    x: wslMarkers.map(m => m.time),
+                    y: wslMarkers.map(() => 0),
+                    mode: 'markers',
+                    marker: {{ size: 12, color: '#9b59b6', symbol: 'square' }},
+                    text: wslMarkers.map(m => m.label),
+                    hoverinfo: 'text',
+                    name: 'WSL Markers'
+                }};
+
+                var tagTrace = {{
+                    x: userTags.map(t => t.time),
+                    y: userTags.map(() => 0),
+                    mode: 'markers+text',
+                    marker: {{ size: 15, color: userTags.map(t => t.color), symbol: 'diamond' }},
+                    text: userTags.map((t, idx) => "#" + (idx + 1)),
+                    textposition: 'top center',
+                    textfont: {{ color: 'white', size: 11 }},
+                    hovertext: userTags.map(t => t.label),
+                    hoverinfo: 'text',
+                    name: 'User Tags'
+                }};
+
+                var data = [lineTrace, waveStartTrace];
+                if (wslMarkers.length > 0) data.push(wslTrace);
+                if (userTags.length > 0) data.push(tagTrace);
+
+                var layout = {{
+                    height: 110,
+                    margin: {{ l: 20, r: 20, t: 10, b: 25 }},
+                    xaxis: {{
+                        title: {{ text: '⚡ Click any marker on timeline to reset video time', font: {{ size: 11, color: '#b8dde1' }} }},
+                        range: [clipStart - 2, clipEnd + 2],
+                        showgrid: true,
+                        gridcolor: '#262730'
+                    }},
+                    yaxis: {{ visible: false, range: [-1, 1.5] }},
+                    plot_bgcolor: 'rgba(0,0,0,0)',
+                    paper_bgcolor: 'rgba(0,0,0,0)',
+                    showlegend: false
+                }};
+
+                Plotly.newPlot('timeline-plot', data, layout, {{responsive: true, displayModeBar: false}});
+
+                // Click event listener to reset video to marker time
+                document.getElementById('timeline-plot').on('plotly_click', function(data){{
+                    if(data.points && data.points.length > 0){{
+                        var clickedTime = data.points[0].x;
+                        if(player && player.seekTo) {{
+                            player.seekTo(clickedTime, true);
+                            player.playVideo();
+                        }}
+                    }}
+                }});
             }}
 
             function jumpToTarget() {{
@@ -269,7 +403,7 @@ def render_interactive_youtube_player(url, start_sec):
     </body>
     </html>
     """
-    components.html(youtube_html, height=450, scrolling=False)
+    components.html(youtube_html, height=480, scrolling=False)
 
 
 # -------------------------------------------------------------
@@ -434,10 +568,10 @@ else:
         selected_wave_id = None
     else:
         comp_df["label"] = (
-            comp_df["competition_name"]
-            + " (ID: "
-            + comp_df["competition_id"].astype(str)
-            + ")"
+                comp_df["competition_name"]
+                + " (ID: "
+                + comp_df["competition_id"].astype(str)
+                + ")"
         )
         comp_map = dict(zip(comp_df["label"], comp_df["competition_id"]))
         comp_labels = list(comp_map.keys())
@@ -480,13 +614,13 @@ else:
             selected_wave_id = None
         else:
             round_df["label"] = (
-                round_df["round_name"]
-                + round_df["round_division"]
-                .fillna("")
-                .apply(lambda x: f" ({x})" if x else "")
-                + " [Round ID: "
-                + round_df["round_id"].astype(str)
-                + "]"
+                    round_df["round_name"]
+                    + round_df["round_division"]
+                    .fillna("")
+                    .apply(lambda x: f" ({x})" if x else "")
+                    + " [Round ID: "
+                    + round_df["round_id"].astype(str)
+                    + "]"
             )
             round_map = dict(zip(round_df["label"], round_df["round_id"]))
             round_labels = list(round_map.keys())
@@ -539,14 +673,14 @@ else:
             else:
                 heat_df["label"] = heat_df.apply(
                     lambda r: (
-                        f"Heat {r['heat_number']}"
-                        + (
-                            f" ({r['heat_label']})"
-                            if pd.notna(r["heat_label"])
-                            and str(r["heat_label"]).strip()
-                            else ""
-                        )
-                        + f" [Heat ID: {r['heat_id']}]"
+                            f"Heat {r['heat_number']}"
+                            + (
+                                f" ({r['heat_label']})"
+                                if pd.notna(r["heat_label"])
+                                   and str(r["heat_label"]).strip()
+                                else ""
+                            )
+                            + f" [Heat ID: {r['heat_id']}]"
                     ),
                     axis=1,
                 )
@@ -594,11 +728,11 @@ else:
                     selected_wave_id = None
                 else:
                     surfer_df["label"] = (
-                        surfer_df["surfer_name"]
-                        + surfer_df["jersey_colour"]
-                        .fillna("")
-                        .apply(lambda x: f" [{x}]" if x else "")
-                        + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
+                            surfer_df["surfer_name"]
+                            + surfer_df["jersey_colour"]
+                            .fillna("")
+                            .apply(lambda x: f" [{x}]" if x else "")
+                            + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
                     )
                     surfer_map = dict(
                         zip(surfer_df["label"], surfer_df["heat_surfer_id"])
@@ -665,15 +799,15 @@ else:
                     else:
                         wave_df["label"] = wave_df.apply(
                             lambda r: (
-                                f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
-                                f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
-                                + (" ⭐" if r.get("is_counted") else "")
-                                + (
-                                    f" [{r['front_back_side']}]"
-                                    if pd.notna(r.get("front_back_side"))
-                                    and str(r.get("front_back_side")).strip()
-                                    else ""
-                                )
+                                    f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
+                                    f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
+                                    + (" ⭐" if r.get("is_counted") else "")
+                                    + (
+                                        f" [{r['front_back_side']}]"
+                                        if pd.notna(r.get("front_back_side"))
+                                           and str(r.get("front_back_side")).strip()
+                                        else ""
+                                    )
                             ),
                             axis=1,
                         )
@@ -695,7 +829,7 @@ else:
                         selected_wave_id = wave_map[sel_wave_label]
                         current_wave = wave_df[
                             wave_df["wave_id"] == selected_wave_id
-                        ].iloc[0]
+                            ].iloc[0]
 
 st.sidebar.divider()
 view_mode = st.sidebar.radio(
@@ -724,8 +858,8 @@ if view_mode == "🎯 Notational Tagger":
     )
 
     if (
-        "scrub_time" not in st.session_state
-        or st.session_state.get("last_wave_id") != selected_wave_id
+            "scrub_time" not in st.session_state
+            or st.session_state.get("last_wave_id") != selected_wave_id
     ):
         st.session_state["scrub_time"] = wave_ts
         st.session_state["last_wave_id"] = selected_wave_id
@@ -734,19 +868,19 @@ if view_mode == "🎯 Notational Tagger":
     bracket_disp = (
         str(current_wave["bracket_name"]).strip()
         if pd.notna(current_wave.get("bracket_name"))
-        and str(current_wave.get("bracket_name")).strip()
+           and str(current_wave.get("bracket_name")).strip()
         else str(current_wave.get("round_name", "N/A"))
     )
     heat_lbl_disp = (
         str(current_wave["heat_label"]).strip()
         if pd.notna(current_wave.get("heat_label"))
-        and str(current_wave.get("heat_label")).strip()
+           and str(current_wave.get("heat_label")).strip()
         else f"Heat {current_wave.get('heat_number', 'N/A')}"
     )
     jersey_disp = (
         f" ({current_wave['jersey_colour']})"
         if pd.notna(current_wave.get("jersey_colour"))
-        and str(current_wave.get("jersey_colour")).strip()
+           and str(current_wave.get("jersey_colour")).strip()
         else ""
     )
 
@@ -761,7 +895,7 @@ if view_mode == "🎯 Notational Tagger":
     fb_side = (
         str(current_wave["front_back_side"]).strip()
         if pd.notna(current_wave.get("front_back_side"))
-        and str(current_wave.get("front_back_side")).strip()
+           and str(current_wave.get("front_back_side")).strip()
         else "N/A"
     )
     is_cnt_str = "Yes ⭐" if bool(current_wave.get("is_counted")) else "No"
@@ -827,37 +961,42 @@ if view_mode == "🎯 Notational Tagger":
     wave_specific_markers_df = pd.DataFrame()
     if not wsl_markers_df.empty:
         score_match_mask = (
-            wsl_markers_df["score"].notna()
-            & pd.notna(current_wave["score"])
-            & (
-                wsl_markers_df["score"].astype(float).round(2)
-                == round(float(current_wave["score"]), 2)
-            )
-            & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
+                wsl_markers_df["score"].notna()
+                & pd.notna(current_wave["score"])
+                & (
+                        wsl_markers_df["score"].astype(float).round(2)
+                        == round(float(current_wave["score"]), 2)
+                )
+                & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
         )
         window_mask = (
-            wsl_markers_df["marker_timestamp_sec"] >= wave_ts - 5
-        ) & (wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35)
+                              wsl_markers_df["marker_timestamp_sec"] >= wave_ts - 5
+                      ) & (wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35)
         wave_specific_markers_df = wsl_markers_df[
             score_match_mask | window_mask
-        ].copy()
+            ].copy()
         if wave_specific_markers_df.empty:
             if pd.notna(current_wave["score"]):
                 wave_specific_markers_df = wsl_markers_df[
                     wsl_markers_df["score"].notna()
                     & (
-                        wsl_markers_df["score"].astype(float).round(2)
-                        == round(float(current_wave["score"]), 2)
+                            wsl_markers_df["score"].astype(float).round(2)
+                            == round(float(current_wave["score"]), 2)
                     )
-                ].copy()
+                    ].copy()
 
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
     with col_vid:
-        st.subheader("📺 Interactive Video Player")
+        st.subheader("📺 Interactive Video Player & Timeline")
 
-        render_interactive_youtube_player(
-            video_url, st.session_state["scrub_time"]
+        # Renders the YouTube player and interactive timeline together in HTML
+        render_interactive_youtube_player_with_timeline(
+            video_url,
+            st.session_state["scrub_time"],
+            tags_df,
+            wsl_markers_df,
+            current_wave["score"],
         )
 
         st.markdown(
@@ -879,9 +1018,9 @@ if view_mode == "🎯 Notational Tagger":
         with c_btn:
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button(
-                f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)",
-                use_container_width=True,
-                type="primary",
+                    f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)",
+                    use_container_width=True,
+                    type="primary",
             ):
                 new_tag_id = execute_commit(
                     """
@@ -921,24 +1060,24 @@ if view_mode == "🎯 Notational Tagger":
         with j4:
             if st.button("+0.5s ▶", use_container_width=True):
                 st.session_state["scrub_time"] = (
-                    st.session_state["scrub_time"] + 0.5
+                        st.session_state["scrub_time"] + 0.5
                 )
                 st.rerun()
         with j5:
             if st.button("+1s ▶", use_container_width=True):
                 st.session_state["scrub_time"] = (
-                    st.session_state["scrub_time"] + 1.0
+                        st.session_state["scrub_time"] + 1.0
                 )
                 st.rerun()
         with j6:
             if st.button("+5s ⏩", use_container_width=True):
                 st.session_state["scrub_time"] = (
-                    st.session_state["scrub_time"] + 5.0
+                        st.session_state["scrub_time"] + 5.0
                 )
                 st.rerun()
 
         with st.expander(
-            "⚙️ Edit Wave Details (Direction, Priority, URL, Timestamp)"
+                "⚙️ Edit Wave Details (Direction, Priority, URL, Timestamp)"
         ):
             with st.form("update_wave_details"):
                 fb_options = ["", "frontside", "backside"]
@@ -1008,108 +1147,6 @@ if view_mode == "🎯 Notational Tagger":
                     st.success("Wave details updated! Refreshing...")
                     st.rerun()
 
-        # Timeline Visualizer
-        st.subheader("⏱️ Wave Timeline & WSL Markers")
-        markers_for_buttons = (
-            wave_specific_markers_df
-            if not wave_specific_markers_df.empty
-            else wsl_markers_df
-        )
-        if not markers_for_buttons.empty:
-            st.markdown("**Jump Video to Official WSL Markers:**")
-            marker_cols = st.columns(min(len(markers_for_buttons), 4))
-            for idx, (_, r) in enumerate(markers_for_buttons.iterrows()):
-                col_target = marker_cols[idx % len(marker_cols)]
-                with col_target:
-                    score_lbl = (
-                        f" {r['score']}p" if pd.notna(r["score"]) else ""
-                    )
-                    btn_label = f"{r['marker_type']}{score_lbl} ({format_mmss(r['marker_timestamp_sec'])})"
-                    if st.button(
-                        btn_label,
-                        key=f"jump_wsl_{idx}_{r['marker_timestamp_sec']}",
-                    ):
-                        st.session_state["scrub_time"] = float(
-                            r["marker_timestamp_sec"]
-                        )
-                        st.rerun()
-
-        clip_start = max(0.0, wave_ts - 1.0)
-        clip_end = wave_ts + 30.0
-        if not tags_df.empty:
-            max_tag_sec = float(tags_df["tagged_at_sec"].max())
-            clip_end = max(clip_end, max_tag_sec + 3.0)
-
-        fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=[clip_start, clip_end],
-                y=[0, 0],
-                mode="lines",
-                line=dict(color="#B8DDE1", width=6),
-                hoverinfo="skip",
-                showlegend=False,
-            )
-        )
-        fig.add_vline(
-            x=wave_ts,
-            line_dash="dash",
-            line_color="#003789",
-            annotation_text=f"Wave Start ({format_mmss(wave_ts)})",
-            annotation_position="top left",
-        )
-        if not wsl_markers_df.empty:
-            fig.add_trace(
-                go.Scatter(
-                    x=wsl_markers_df["marker_timestamp_sec"],
-                    y=[0] * len(wsl_markers_df),
-                    mode="markers",
-                    marker=dict(size=12, color="#9b59b6", symbol="square"),
-                    hovertext=[
-                        f"WSL {r['marker_type']}: {r['surfer_name']} ({r['score']} pts)"
-                        for _, r in wsl_markers_df.iterrows()
-                    ],
-                    hoverinfo="text",
-                    name="WSL Markers",
-                )
-            )
-        if not tags_df.empty:
-            colors = [
-                "#2ECC71"
-                if c == "complete"
-                else ("#E74C3C" if c == "incomplete" else "#F39C12")
-                for c in tags_df["completion"]
-            ]
-            fig.add_trace(
-                go.Scatter(
-                    x=tags_df["tagged_at_sec"],
-                    y=[0] * len(tags_df),
-                    mode="markers+text",
-                    marker=dict(size=16, color=colors, symbol="diamond"),
-                    text=[f"#{i + 1}" for i in range(len(tags_df))],
-                    textposition="top center",
-                    hovertext=[
-                        f"#{i + 1}: {r['manoeuvre_name'] or 'Unassigned'} ({r['completion'] or 'Pending'}) @ {format_mmss(r['tagged_at_sec'])}"
-                        for i, (_, r) in enumerate(tags_df.iterrows())
-                    ],
-                    hoverinfo="text",
-                    name="User Tags",
-                )
-            )
-        fig.update_layout(
-            height=130,
-            margin=dict(l=20, r=20, t=30, b=30),
-            xaxis=dict(
-                title="Video Time (Seconds)",
-                range=[clip_start - 2, clip_end + 2],
-                showgrid=True,
-            ),
-            yaxis=dict(visible=False, range=[-1, 1.5]),
-            plot_bgcolor="rgba(0,0,0,0)",
-            showlegend=False,
-        )
-        st.plotly_chart(fig, use_container_width=True)
-
         # Ordered Wave Marker & Manoeuvre Sequence Table
         st.subheader("📋 Wave Marker & Ordered Manoeuvre Sequence")
 
@@ -1163,18 +1200,18 @@ if view_mode == "🎯 Notational Tagger":
                 )
                 spec_parts = []
                 if (
-                    pd.notna(tr.get("aerial_grab"))
-                    and str(tr["aerial_grab"]).strip()
+                        pd.notna(tr.get("aerial_grab"))
+                        and str(tr["aerial_grab"]).strip()
                 ):
                     spec_parts.append(f"Grab: {tr['aerial_grab']}")
                 if (
-                    pd.notna(tr.get("aerial_landing"))
-                    and str(tr["aerial_landing"]).strip()
+                        pd.notna(tr.get("aerial_landing"))
+                        and str(tr["aerial_landing"]).strip()
                 ):
                     spec_parts.append(f"Land: {tr['aerial_landing']}")
                 if (
-                    pd.notna(tr.get("barrel_exit"))
-                    and str(tr["barrel_exit"]).strip()
+                        pd.notna(tr.get("barrel_exit"))
+                        and str(tr["barrel_exit"]).strip()
                 ):
                     spec_parts.append(f"Exit: {tr['barrel_exit']}")
 
@@ -1232,8 +1269,8 @@ if view_mode == "🎯 Notational Tagger":
 
             default_idx = 0
             if (
-                "selected_tag_id" in st.session_state
-                and st.session_state["selected_tag_id"] in tag_options
+                    "selected_tag_id" in st.session_state
+                    and st.session_state["selected_tag_id"] in tag_options
             ):
                 default_idx = tag_options.index(
                     st.session_state["selected_tag_id"]
@@ -1249,10 +1286,10 @@ if view_mode == "🎯 Notational Tagger":
 
             active_row = tags_df[
                 tags_df["tag_id"].astype(str) == active_tag_id
-            ].iloc[0]
+                ].iloc[0]
 
             if st.button(
-                f"▶️ Jump Player to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"
+                    f"▶️ Jump Player to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"
             ):
                 st.session_state["scrub_time"] = float(
                     active_row["tagged_at_sec"]
@@ -1267,7 +1304,7 @@ if view_mode == "🎯 Notational Tagger":
                 "SELECT manoeuvre_type_id, name, category FROM manoeuvre_type_table ORDER BY category, name;"
             )
             m_types_df["label"] = (
-                m_types_df["name"] + " (" + m_types_df["category"] + ")"
+                    m_types_df["name"] + " (" + m_types_df["category"] + ")"
             )
             type_options = ["➕ Add New Manoeuvre Type..."] + list(
                 m_types_df["label"]
@@ -1278,7 +1315,7 @@ if view_mode == "🎯 Notational Tagger":
                 matched = m_types_df[
                     m_types_df["manoeuvre_type_id"]
                     == active_row["manoeuvre_type_id"]
-                ]
+                    ]
                 if not matched.empty:
                     lbl = matched.iloc[0]["label"]
                     if lbl in type_options:
@@ -1312,7 +1349,7 @@ if view_mode == "🎯 Notational Tagger":
             else:
                 matched_row = m_types_df[
                     m_types_df["label"] == selected_type_label
-                ].iloc[0]
+                    ].iloc[0]
                 selected_m_type_id = int(matched_row["manoeuvre_type_id"])
                 selected_category = matched_row["category"].lower()
 
