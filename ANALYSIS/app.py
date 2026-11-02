@@ -1293,20 +1293,12 @@ if view_mode == "🎯 Notational Tagger":
         else f"🌐 **Standard Mode (Latest Global Data — Logged in as {ACTIVE_USER})**"
     )
 
-    top_c1, top_c2 = st.columns([4.2, 1.0])
-    with top_c1:
-        st.markdown(
-            f"### 🏄 **{current_wave.get('competition_name', 'Competition')}**  \n"
-            f"**Bracket:** `{bracket_disp}` &nbsp;|&nbsp; "
-            f"**Heat Label:** `{heat_lbl_disp}` *(Round: {current_wave.get('round_name')}, Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
-            f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}` &nbsp;|&nbsp; {mode_badge}"
-        )
-    with top_c2:
-        if st.button("📈 Back to Wave Tracker", use_container_width=True):
-            st.session_state["filter_view_mode"] = (
-                "📈 Notation Coverage & Wave Tracker"
-            )
-            st.rerun()
+    st.markdown(
+        f"### 🏄 **{current_wave.get('competition_name', 'Competition')}**  \n"
+        f"**Bracket:** `{bracket_disp}` &nbsp;|&nbsp; "
+        f"**Heat Label:** `{heat_lbl_disp}` *(Round: {current_wave.get('round_name')}, Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
+        f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}` &nbsp;|&nbsp; {mode_badge}"
+    )
 
     # Header Metrics Bar
     fb_side = (
