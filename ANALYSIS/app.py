@@ -2,7 +2,6 @@ import json
 import os
 import re
 import tempfile
-import time
 import pandas as pd
 import plotly.graph_objects as go
 import psycopg2
@@ -111,7 +110,7 @@ def execute_commit(query, params=None, fetch_one=False):
 
 
 # -------------------------------------------------------------
-# TIME FORMATTING HELPERS
+# TIME, BOOLEAN & NAVIGATION HELPERS
 # -------------------------------------------------------------
 def format_mmss(total_seconds):
     """Converts total seconds into MM:SS or HH:MM:SS format."""
@@ -139,6 +138,32 @@ def parse_priority_bool(val):
             return False
         return None
     return bool(val)
+
+
+def trigger_wave_jump(row_dict):
+    """Stages a jump payload to be applied before sidebar widgets render on the next rerun."""
+    st.session_state["_pending_wave_jump"] = {
+        "competition_id": int(row_dict["competition_id"]),
+        "round_id": int(row_dict["round_id"]),
+        "heat_id": int(row_dict["heat_id"]),
+        "heat_surfer_id": int(row_dict["heat_surfer_id"]),
+        "wave_id": int(row_dict["wave_id"]),
+    }
+    st.rerun()
+
+
+# Apply any pending wave jump BEFORE sidebar widgets are instantiated
+if "_pending_wave_jump" in st.session_state:
+    jmp = st.session_state.pop("_pending_wave_jump")
+    # Sync both standard cascading dropdown keys and advanced ID keys
+    st.session_state["filter_sel_comp_id"] = jmp["competition_id"]
+    st.session_state["filter_sel_round_id"] = jmp["round_id"]
+    st.session_state["filter_sel_heat_id"] = jmp["heat_id"]
+    st.session_state["filter_sel_heat_surfer_id"] = jmp["heat_surfer_id"]
+    st.session_state["filter_sel_wave_id"] = jmp["wave_id"]
+    st.session_state["filter_selected_wave_id"] = jmp["wave_id"]
+    st.session_state["filter_view_mode"] = "🎯 Notational Tagger"
+    st.session_state.pop("scrub_time", None)
 
 
 # -------------------------------------------------------------
@@ -199,7 +224,6 @@ def get_yt_tagger_component():
     </div>
 
     <script>
-        // Minimal Streamlit Component Messaging Bridge
         function sendMessageToStreamlitClient(type, data) {
             var outData = Object.assign({ isStreamlitMessage: true, type: type }, data);
             window.parent.postMessage(outData, "*");
@@ -685,6 +709,8 @@ if advanced_id_mode:
         current_wave = wave_check.iloc[0]
 
 else:
+    # All 5 cascading selectors use integer IDs as options + format_func for display
+    # so programmatic jumps and metadata updates never collide with label strings.
     comp_df = run_query(f"""
         SELECT c.competition_id, c.competition_name, c.event_year, c.tour
         FROM public.competition_table c
@@ -709,22 +735,23 @@ else:
             + comp_df["competition_id"].astype(str)
             + ")"
         )
-        comp_map = dict(zip(comp_df["label"], comp_df["competition_id"]))
-        comp_labels = list(comp_map.keys())
+        comp_id_list = [int(x) for x in comp_df["competition_id"].tolist()]
+        comp_id_to_label = dict(zip(comp_id_list, comp_df["label"].tolist()))
 
-        curr_comp_label = st.session_state.get(
-            "filter_sel_comp_label", comp_labels[0]
+        curr_comp_id = st.session_state.get(
+            "filter_sel_comp_id", comp_id_list[0]
         )
-        if curr_comp_label not in comp_labels:
-            curr_comp_label = comp_labels[0]
+        if curr_comp_id not in comp_id_list:
+            curr_comp_id = comp_id_list[0]
+            st.session_state["filter_sel_comp_id"] = curr_comp_id
 
-        sel_comp_label = st.sidebar.selectbox(
+        sel_comp_id = st.sidebar.selectbox(
             "1. Competition",
-            comp_labels,
-            index=comp_labels.index(curr_comp_label),
-            key="filter_sel_comp_label",
+            options=comp_id_list,
+            format_func=lambda cid: comp_id_to_label.get(cid, str(cid)),
+            index=comp_id_list.index(curr_comp_id),
+            key="filter_sel_comp_id",
         )
-        sel_comp_id = comp_map[sel_comp_label]
 
         round_df = run_query(
             f"""
@@ -740,7 +767,7 @@ else:
               )
             ORDER BY r.round_order, r.round_id;
         """,
-            (sel_comp_id,),
+            (int(sel_comp_id),),
         )
 
         if round_df.empty:
@@ -758,22 +785,25 @@ else:
                 + round_df["round_id"].astype(str)
                 + "]"
             )
-            round_map = dict(zip(round_df["label"], round_df["round_id"]))
-            round_labels = list(round_map.keys())
-
-            curr_round_label = st.session_state.get(
-                "filter_sel_round_label", round_labels[0]
+            round_id_list = [int(x) for x in round_df["round_id"].tolist()]
+            round_id_to_label = dict(
+                zip(round_id_list, round_df["label"].tolist())
             )
-            if curr_round_label not in round_labels:
-                curr_round_label = round_labels[0]
 
-            sel_round_label = st.sidebar.selectbox(
+            curr_round_id = st.session_state.get(
+                "filter_sel_round_id", round_id_list[0]
+            )
+            if curr_round_id not in round_id_list:
+                curr_round_id = round_id_list[0]
+                st.session_state["filter_sel_round_id"] = curr_round_id
+
+            sel_round_id = st.sidebar.selectbox(
                 "2. Round",
-                round_labels,
-                index=round_labels.index(curr_round_label),
-                key="filter_sel_round_label",
+                options=round_id_list,
+                format_func=lambda rid: round_id_to_label.get(rid, str(rid)),
+                index=round_id_list.index(curr_round_id),
+                key="filter_sel_round_id",
             )
-            sel_round_id = round_map[sel_round_label]
 
             heat_df = run_query(
                 f"""
@@ -798,7 +828,7 @@ else:
                   )
                 ORDER BY h.heat_number;
             """,
-                (sel_round_id,),
+                (int(sel_round_id),),
             )
 
             if heat_df.empty:
@@ -820,22 +850,25 @@ else:
                     ),
                     axis=1,
                 )
-                heat_map = dict(zip(heat_df["label"], heat_df["heat_id"]))
-                heat_labels = list(heat_map.keys())
-
-                curr_heat_label = st.session_state.get(
-                    "filter_sel_heat_label", heat_labels[0]
+                heat_id_list = [int(x) for x in heat_df["heat_id"].tolist()]
+                heat_id_to_label = dict(
+                    zip(heat_id_list, heat_df["label"].tolist())
                 )
-                if curr_heat_label not in heat_labels:
-                    curr_heat_label = heat_labels[0]
 
-                sel_heat_label = st.sidebar.selectbox(
+                curr_heat_id = st.session_state.get(
+                    "filter_sel_heat_id", heat_id_list[0]
+                )
+                if curr_heat_id not in heat_id_list:
+                    curr_heat_id = heat_id_list[0]
+                    st.session_state["filter_sel_heat_id"] = curr_heat_id
+
+                sel_heat_id = st.sidebar.selectbox(
                     "3. Heat",
-                    heat_labels,
-                    index=heat_labels.index(curr_heat_label),
-                    key="filter_sel_heat_label",
+                    options=heat_id_list,
+                    format_func=lambda hid: heat_id_to_label.get(hid, str(hid)),
+                    index=heat_id_list.index(curr_heat_id),
+                    key="filter_sel_heat_id",
                 )
-                sel_heat_id = heat_map[sel_heat_label]
 
                 surfer_df = run_query(
                     f"""
@@ -854,7 +887,7 @@ else:
                       )
                     ORDER BY hs.place_in_heat NULLS LAST, surfer_name;
                 """,
-                    (sel_heat_id,),
+                    (int(sel_heat_id),),
                 )
 
                 if surfer_df.empty:
@@ -868,26 +901,37 @@ else:
                         + surfer_df["jersey_colour"]
                         .fillna("")
                         .apply(lambda x: f" [{x}]" if x else "")
-                        + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
+                        + " [Surfer ID: "
+                        + surfer_df["surfer_id"].astype(str)
+                        + ", HS ID: "
+                        + surfer_df["heat_surfer_id"].astype(str)
+                        + "]"
                     )
-                    surfer_map = dict(
-                        zip(surfer_df["label"], surfer_df["heat_surfer_id"])
+                    hs_id_list = [
+                        int(x) for x in surfer_df["heat_surfer_id"].tolist()
+                    ]
+                    hs_id_to_label = dict(
+                        zip(hs_id_list, surfer_df["label"].tolist())
                     )
-                    surfer_labels = list(surfer_map.keys())
 
-                    curr_surfer_label = st.session_state.get(
-                        "filter_sel_surfer_label", surfer_labels[0]
+                    curr_hs_id = st.session_state.get(
+                        "filter_sel_heat_surfer_id", hs_id_list[0]
                     )
-                    if curr_surfer_label not in surfer_labels:
-                        curr_surfer_label = surfer_labels[0]
+                    if curr_hs_id not in hs_id_list:
+                        curr_hs_id = hs_id_list[0]
+                        st.session_state["filter_sel_heat_surfer_id"] = (
+                            curr_hs_id
+                        )
 
-                    sel_surfer_label = st.sidebar.selectbox(
+                    sel_heat_surfer_id = st.sidebar.selectbox(
                         "4. Surfer",
-                        surfer_labels,
-                        index=surfer_labels.index(curr_surfer_label),
-                        key="filter_sel_surfer_label",
+                        options=hs_id_list,
+                        format_func=lambda hsid: hs_id_to_label.get(
+                            hsid, str(hsid)
+                        ),
+                        index=hs_id_list.index(curr_hs_id),
+                        key="filter_sel_heat_surfer_id",
                     )
-                    sel_heat_surfer_id = surfer_map[sel_surfer_label]
 
                     wave_df = run_query(
                         f"""
@@ -924,7 +968,7 @@ else:
                         WHERE w.heat_surfer_id = %s {wave_filter_sql}
                         ORDER BY w.wave_number;
                     """,
-                        (sel_heat_surfer_id,),
+                        (int(sel_heat_surfer_id),),
                     )
 
                     if wave_df.empty:
@@ -947,9 +991,9 @@ else:
                             ),
                             axis=1,
                         )
-                        # Keyed by wave_id (int) rather than label string so editing direction/priority
-                        # never invalidates the selectbox selection or jumps back to Wave #1!
-                        wave_id_list = [int(x) for x in wave_df["wave_id"].tolist()]
+                        wave_id_list = [
+                            int(x) for x in wave_df["wave_id"].tolist()
+                        ]
                         wave_id_to_label = dict(
                             zip(wave_id_list, wave_df["label"].tolist())
                         )
@@ -959,6 +1003,9 @@ else:
                         )
                         if curr_wave_id not in wave_id_list:
                             curr_wave_id = wave_id_list[0]
+                            st.session_state["filter_sel_wave_id"] = (
+                                curr_wave_id
+                            )
 
                         selected_wave_id = st.sidebar.selectbox(
                             "5. Wave (Score)",
@@ -1051,14 +1098,24 @@ if view_mode == "🎯 Notational Tagger":
         else ""
     )
 
-    st.markdown(
-        f"### 🏄 **{current_wave.get('competition_name', 'Competition')}**  \n"
-        f"**Bracket:** `{bracket_disp}` &nbsp;|&nbsp; "
-        f"**Heat Label:** `{heat_lbl_disp}` *(Round: {current_wave.get('round_name')}, Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
-        f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}`"
-    )
+    top_c1, top_c2 = st.columns([4.2, 1.0])
+    with top_c1:
+        st.markdown(
+            f"### 🏄 **{current_wave.get('competition_name', 'Competition')}**  \n"
+            f"**Bracket:** `{bracket_disp}` &nbsp;|&nbsp; "
+            f"**Heat Label:** `{heat_lbl_disp}` *(Round: {current_wave.get('round_name')}, Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
+            f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}`"
+        )
+    with top_c2:
+        if st.button(
+            "📈 Back to Wave Tracker", use_container_width=True
+        ):
+            st.session_state["filter_view_mode"] = (
+                "📈 Notation Coverage & Wave Tracker"
+            )
+            st.rerun()
 
-    # Header Metrics Bar (Using parse_priority_bool so numpy.bool_ evaluates properly!)
+    # Header Metrics Bar
     fb_side = (
         str(current_wave["front_back_side"]).strip()
         if pd.notna(current_wave.get("front_back_side"))
@@ -1173,7 +1230,6 @@ if view_mode == "🎯 Notational Tagger":
             "💡 Click **➕ Tag Manoeuvre Here** directly under the video to automatically log the live video timestamp in one click."
         )
 
-        # Render bidirectional component & handle one-click tagging event
         player_event = render_interactive_youtube_player_with_timeline(
             video_url,
             st.session_state["scrub_time"],
@@ -1698,7 +1754,7 @@ if view_mode == "🎯 Notational Tagger":
 elif view_mode == "📈 Notation Coverage & Wave Tracker":
     st.subheader("📈 Competition, Round, Heat & Wave Notation Tracker")
     st.caption(
-        "Filter across competitions, rounds, heats, surfers, and wave attributes to track notation progress and total manoeuvres per wave."
+        "Filter across competitions, rounds, heats, surfers, and wave attributes to track notation progress, or click any row in the table to jump straight into the **Notational Tagger**."
     )
 
     tracker_df = run_query(
@@ -1713,6 +1769,7 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             r.round_order,
             h.heat_id,
             h.heat_number,
+            hs.heat_surfer_id,
             s.surfer_id,
             s.first_name || ' ' || s.last_name AS surfer_name,
             hs.jersey_colour,
@@ -1740,7 +1797,7 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
         GROUP BY
             c.competition_id, c.competition_name, c.event_year, c.tour,
             r.round_id, r.round_name, r.round_order,
-            h.heat_id, h.heat_number,
+            h.heat_id, h.heat_number, hs.heat_surfer_id,
             s.surfer_id, s.first_name, s.last_name, hs.jersey_colour,
             w.wave_id, w.wave_number, w.score, w.is_counted, w.front_back_side, w.priority_status
         ORDER BY
@@ -1759,39 +1816,65 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
     )
     tracker_df["heat_display"] = "Heat " + tracker_df["heat_number"].astype(str)
     tracker_df["direction_display"] = (
-        tracker_df["front_back_side"].fillna("Unassigned").replace("", "Unassigned")
+        tracker_df["front_back_side"]
+        .fillna("Unassigned")
+        .replace("", "Unassigned")
     )
 
     # Filter Bar
-    with st.expander("🔍 Filter Competitions, Rounds, Heats, Surfers & Notation Status", expanded=True):
+    with st.expander(
+        "🔍 Filter Competitions, Rounds, Heats, Surfers & Notation Status",
+        expanded=True,
+    ):
         f1, f2, f3 = st.columns(3)
         with f1:
-            comp_opts = sorted(tracker_df["competition_name"].dropna().unique())
+            comp_opts = sorted(
+                tracker_df["competition_name"].dropna().unique()
+            )
             sel_comps = st.multiselect("Competitions", comp_opts, default=[])
         with f2:
-            df_r = tracker_df[tracker_df["competition_name"].isin(sel_comps)] if sel_comps else tracker_df
+            df_r = (
+                tracker_df[tracker_df["competition_name"].isin(sel_comps)]
+                if sel_comps
+                else tracker_df
+            )
             round_opts = list(df_r["round_name"].dropna().unique())
             sel_rounds = st.multiselect("Rounds", round_opts, default=[])
         with f3:
-            df_h = df_r[df_r["round_name"].isin(sel_rounds)] if sel_rounds else df_r
+            df_h = (
+                df_r[df_r["round_name"].isin(sel_rounds)]
+                if sel_rounds
+                else df_r
+            )
             heat_opts = list(df_h["heat_display"].dropna().unique())
             sel_heats = st.multiselect("Heats", heat_opts, default=[])
 
         f4, f5, f6 = st.columns(3)
         with f4:
-            df_s = df_h[df_h["heat_display"].isin(sel_heats)] if sel_heats else df_h
+            df_s = (
+                df_h[df_h["heat_display"].isin(sel_heats)]
+                if sel_heats
+                else df_h
+            )
             surfer_opts = sorted(df_s["surfer_name"].dropna().unique())
             sel_surfers = st.multiselect("Surfers", surfer_opts, default=[])
         with f5:
-            status_opts = ["✅ Notated (≥1 Manoeuvre)", "⏳ Unnotated (0 Manoeuvres)"]
-            sel_status = st.multiselect("Notation Status", status_opts, default=[])
+            status_opts = [
+                "✅ Notated (≥1 Manoeuvre)",
+                "⏳ Unnotated (0 Manoeuvres)",
+            ]
+            sel_status = st.multiselect(
+                "Notation Status", status_opts, default=[]
+            )
         with f6:
             dir_opts = sorted(tracker_df["direction_display"].unique())
             sel_dirs = st.multiselect("Wave Direction", dir_opts, default=[])
 
     filtered_df = tracker_df.copy()
     if sel_comps:
-        filtered_df = filtered_df[filtered_df["competition_name"].isin(sel_comps)]
+        filtered_df = filtered_df[
+            filtered_df["competition_name"].isin(sel_comps)
+        ]
     if sel_rounds:
         filtered_df = filtered_df[filtered_df["round_name"].isin(sel_rounds)]
     if sel_heats:
@@ -1799,15 +1882,23 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
     if sel_surfers:
         filtered_df = filtered_df[filtered_df["surfer_name"].isin(sel_surfers)]
     if sel_status:
-        filtered_df = filtered_df[filtered_df["notated_status"].isin(sel_status)]
+        filtered_df = filtered_df[
+            filtered_df["notated_status"].isin(sel_status)
+        ]
     if sel_dirs:
-        filtered_df = filtered_df[filtered_df["direction_display"].isin(sel_dirs)]
+        filtered_df = filtered_df[
+            filtered_df["direction_display"].isin(sel_dirs)
+        ]
+
+    filtered_df = filtered_df.reset_index(drop=True)
 
     # Top KPI Summary Metrics
     total_waves_cnt = len(filtered_df)
     notated_waves_cnt = int(filtered_df["is_notated"].sum())
     pct_notated = (
-        (notated_waves_cnt / total_waves_cnt * 100.0) if total_waves_cnt > 0 else 0.0
+        (notated_waves_cnt / total_waves_cnt * 100.0)
+        if total_waves_cnt > 0
+        else 0.0
     )
     total_man_cnt = int(filtered_df["total_manoeuvres"].sum())
     avg_man_per_notated = (
@@ -1829,59 +1920,117 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
     st.divider()
 
     sub_tab_waves, sub_tab_comp_summary = st.tabs(
-        ["🌊 Wave-Level Manoeuvre Counts", "🏆 Competition & Round Coverage Summary"]
+        [
+            "🌊 Wave-Level Manoeuvre Counts (Click Row to Jump)",
+            "🏆 Competition & Round Coverage Summary",
+        ]
     )
 
     with sub_tab_waves:
-        display_cols = [
-            "competition_name",
-            "round_name",
-            "heat_number",
-            "surfer_name",
-            "wave_id",
-            "wave_number",
-            "wave_score",
-            "is_counted",
-            "direction_display",
-            "notated_status",
-            "total_manoeuvres",
-            "turn_count",
-            "air_count",
-            "barrel_count",
-            "completed_manoeuvres",
-            "incomplete_manoeuvres",
-            "manoeuvre_sequence",
-        ]
-        wave_table_disp = filtered_df[display_cols].rename(
-            columns={
-                "competition_name": "Competition",
-                "round_name": "Round",
-                "heat_number": "Heat #",
-                "surfer_name": "Surfer",
-                "wave_id": "Wave ID",
-                "wave_number": "Wave #",
-                "wave_score": "Score",
-                "is_counted": "Counted",
-                "direction_display": "Direction",
-                "notated_status": "Status",
-                "total_manoeuvres": "Total Manoeuvres",
-                "turn_count": "Turns",
-                "air_count": "✈️ Airs",
-                "barrel_count": "🌊 Barrels",
-                "completed_manoeuvres": "Complete",
-                "incomplete_manoeuvres": "Incomplete",
-                "manoeuvre_sequence": "Manoeuvre Sequence",
-            }
-        )
-        st.dataframe(wave_table_disp, use_container_width=True, hide_index=True)
+        if filtered_df.empty:
+            st.info("No waves match the current multi-select filters.")
+        else:
+            # Action Bar for Quick-Jumping to Notational Tagger
+            unnotated_subset = filtered_df[~filtered_df["is_notated"]]
 
-        csv_bytes = wave_table_disp.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            "📥 Download Filtered Wave Manoeuvre Counts (CSV)",
-            data=csv_bytes,
-            file_name="wave_manoeuvre_counts.csv",
-            mime="text/csv",
-        )
+            # Check if a row is currently selected in the interactive dataframe
+            selection_state = st.session_state.get("wave_tracker_table", {})
+            selected_rows = (
+                selection_state.get("selection", {}).get("rows", [])
+                if isinstance(selection_state, dict)
+                else []
+            )
+
+            jb1, jb2 = st.columns([1.4, 1.0])
+            with jb1:
+                if selected_rows:
+                    sel_idx = selected_rows[0]
+                    if 0 <= sel_idx < len(filtered_df):
+                        target_row = filtered_df.iloc[sel_idx]
+                        btn_label = (
+                            f"🎯 Open Selected Wave #{target_row['wave_number']} "
+                            f"(ID: {target_row['wave_id']} — {target_row['surfer_name']}, "
+                            f"{target_row['round_name']} H{target_row['heat_number']}) in Notational Tagger"
+                        )
+                        if st.button(
+                            btn_label,
+                            type="primary",
+                            use_container_width=True,
+                        ):
+                            trigger_wave_jump(target_row)
+                else:
+                    st.info(
+                        "👆 **Tip:** Click the checkbox on the left of any row below to load a one-click jump button for that wave."
+                    )
+
+            with jb2:
+                if not unnotated_subset.empty:
+                    next_unnotated = unnotated_subset.iloc[0]
+                    if st.button(
+                        f"⏭️ Jump to Next Unnotated Wave (ID #{next_unnotated['wave_id']} — {next_unnotated['surfer_name']})",
+                        use_container_width=True,
+                    ):
+                        trigger_wave_jump(next_unnotated)
+                else:
+                    st.success("🎉 All waves in this filter view are notated!")
+
+            display_cols = [
+                "competition_name",
+                "round_name",
+                "heat_number",
+                "surfer_name",
+                "wave_id",
+                "wave_number",
+                "wave_score",
+                "is_counted",
+                "direction_display",
+                "notated_status",
+                "total_manoeuvres",
+                "turn_count",
+                "air_count",
+                "barrel_count",
+                "completed_manoeuvres",
+                "incomplete_manoeuvres",
+                "manoeuvre_sequence",
+            ]
+            wave_table_disp = filtered_df[display_cols].rename(
+                columns={
+                    "competition_name": "Competition",
+                    "round_name": "Round",
+                    "heat_number": "Heat #",
+                    "surfer_name": "Surfer",
+                    "wave_id": "Wave ID",
+                    "wave_number": "Wave #",
+                    "wave_score": "Score",
+                    "is_counted": "Counted",
+                    "direction_display": "Direction",
+                    "notated_status": "Status",
+                    "total_manoeuvres": "Total Manoeuvres",
+                    "turn_count": "Turns",
+                    "air_count": "✈️ Airs",
+                    "barrel_count": "🌊 Barrels",
+                    "completed_manoeuvres": "Complete",
+                    "incomplete_manoeuvres": "Incomplete",
+                    "manoeuvre_sequence": "Manoeuvre Sequence",
+                }
+            )
+
+            st.dataframe(
+                wave_table_disp,
+                use_container_width=True,
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="wave_tracker_table",
+            )
+
+            csv_bytes = wave_table_disp.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "📥 Download Filtered Wave Manoeuvre Counts (CSV)",
+                data=csv_bytes,
+                file_name="wave_manoeuvre_counts.csv",
+                mime="text/csv",
+            )
 
     with sub_tab_comp_summary:
         if not filtered_df.empty:
