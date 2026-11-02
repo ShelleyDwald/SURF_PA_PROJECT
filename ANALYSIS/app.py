@@ -314,7 +314,7 @@ def render_interactive_youtube_player_with_timeline(
                     height: 110,
                     margin: {{ l: 20, r: 20, t: 10, b: 25 }},
                     xaxis: {{
-                        title: {{ text: '⚡ Click any marker on timeline to reset video time', font: {{ size: 11, color: '#b8dde1' }} }},
+                        title: {{ text: '⚡ Click marker to jump 0.5s before timestamp', font: {{ size: 11, color: '#b8dde1' }} }},
                         range: [clipStart - 2, clipEnd + 2],
                         showgrid: true,
                         gridcolor: '#262730'
@@ -327,12 +327,13 @@ def render_interactive_youtube_player_with_timeline(
 
                 Plotly.newPlot('timeline-plot', data, layout, {{responsive: true, displayModeBar: false}});
 
-                // Click event listener to reset video to marker time
+                // Click event listener: jumps to 0.5s before the clicked marker time
                 document.getElementById('timeline-plot').on('plotly_click', function(data){{
                     if(data.points && data.points.length > 0){{
                         var clickedTime = data.points[0].x;
+                        var targetSeek = Math.max(0, clickedTime - 0.5);
                         if(player && player.seekTo) {{
-                            player.seekTo(clickedTime, true);
+                            player.seekTo(targetSeek, true);
                             player.playVideo();
                         }}
                     }}
@@ -984,6 +985,13 @@ if view_mode == "🎯 Notational Tagger":
                             == round(float(current_wave["score"]), 2)
                     )
                     ].copy()
+
+    # Pre-calculate clip bounds for forms/editors
+    clip_start = max(0.0, wave_ts - 1.0)
+    clip_end = wave_ts + 30.0
+    if not tags_df.empty:
+        max_tag_sec = float(tags_df["tagged_at_sec"].max())
+        clip_end = max(clip_end, max_tag_sec + 3.0)
 
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
