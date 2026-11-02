@@ -420,7 +420,7 @@ def get_yt_tagger_component():
             } else {
                 initOrUpdatePlayer(args);
             }
-            setFrameHeight(575);
+            setFrameHeight(610);
         });
 
         function initOrUpdatePlayer(args) {
@@ -469,7 +469,7 @@ def get_yt_tagger_component():
             if (timerInterval) clearInterval(timerInterval);
             timerInterval = setInterval(updateTimerDisplay, 200);
             buildTimeline();
-            setFrameHeight(575);
+            setFrameHeight(610);
         }
 
         function onPlayerStateChange(event) {
