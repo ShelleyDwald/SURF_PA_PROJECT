@@ -1,5 +1,8 @@
 import json
+import os
 import re
+import tempfile
+import time
 import pandas as pd
 import plotly.graph_objects as go
 import psycopg2
@@ -10,15 +13,13 @@ import streamlit.components.v1 as components
 # -------------------------------------------------------------
 # PASSWORD PROTECTION GATE
 # -------------------------------------------------------------
-
-
 def check_password():
     """Returns `True` if the user entered the correct password."""
 
     def password_entered():
         if st.session_state["password"] == st.secrets["app_password"]:
             st.session_state["password_correct"] = True
-            del st.session_state["password"]  # Clear password from session state
+            del st.session_state["password"]
         else:
             st.session_state["password_correct"] = False
 
@@ -113,7 +114,7 @@ def execute_commit(query, params=None, fetch_one=False):
 # TIME FORMATTING HELPERS
 # -------------------------------------------------------------
 def format_mmss(total_seconds):
-    """Converts total seconds into MM:SS or HH:MM:SS format (e.g. 20383 -> 05:39:43)."""
+    """Converts total seconds into MM:SS or HH:MM:SS format."""
     if pd.isna(total_seconds):
         return "00:00"
     total_seconds = float(total_seconds)
@@ -126,8 +127,22 @@ def format_mmss(total_seconds):
     return f"{m:02d}:{s:02d}"
 
 
+def parse_priority_bool(val):
+    """Safely converts PostgreSQL/Pandas/NumPy boolean or None to Python True/False/None."""
+    if val is None or pd.isna(val):
+        return None
+    if isinstance(val, str):
+        v = val.strip().lower()
+        if v in ("true", "t", "1", "yes"):
+            return True
+        if v in ("false", "f", "0", "no"):
+            return False
+        return None
+    return bool(val)
+
+
 # -------------------------------------------------------------
-# YOUTUBE EMBED HELPER WITH EMBEDDED PLOTLY TIMELINE
+# BIDIRECTIONAL YOUTUBE + PLOTLY COMPONENT (ONE-CLICK TAGGING)
 # -------------------------------------------------------------
 def extract_youtube_id(url):
     if not url:
@@ -136,17 +151,346 @@ def extract_youtube_id(url):
     return match.group(1) if match else None
 
 
+@st.cache_resource
+def get_yt_tagger_component():
+    """Creates a lightweight bidirectional Streamlit component for one-click video tagging."""
+    comp_dir = os.path.join(tempfile.gettempdir(), "st_yt_surf_tagger_v2")
+    os.makedirs(comp_dir, exist_ok=True)
+    index_path = os.path.join(comp_dir, "index.html")
+
+    html_code = """<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8" />
+    <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+    <style>
+        body { font-family: sans-serif; margin: 0; background: #0e1117; color: white; text-align: center; overflow: hidden; }
+        #player-container { position: relative; width: 100%; max-width: 780px; margin: 0 auto; }
+        #controls { margin-top: 8px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
+        button {
+            background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 8px 13px;
+            font-size: 13px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: all 0.15s;
+        }
+        button:hover { background-color: #3f404a; border-color: #ff4b4b; }
+        #play-btn { background-color: #003789; border-color: #004ac9; }
+        #tag-now-btn {
+            background-color: #ff4b4b; border-color: #ff2121; color: white;
+            padding: 8px 18px; font-size: 14px; box-shadow: 0 2px 8px rgba(255, 75, 75, 0.35);
+        }
+        #tag-now-btn:hover { background-color: #ff2121; transform: translateY(-1px); }
+        #time-display { font-size: 14px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }
+        #timeline-plot { width: 100%; height: 145px; margin-top: 6px; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <div id="player-container">
+        <div id="time-display">▶ Loading Player...</div>
+        <div id="youtube-player"></div>
+        <div id="timeline-plot"></div>
+        <div id="controls">
+            <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
+            <button onclick="seekBy(-1.0)">⏪ -1s</button>
+            <button onclick="seekBy(-0.2)">◀ -0.2s</button>
+            <button onclick="seekBy(0.2)">+0.2s ▶</button>
+            <button onclick="seekBy(1.0)">+1s ⏩</button>
+            <button id="tag-now-btn" onclick="tagManoeuvreNow()">➕ Tag Manoeuvre Here</button>
+            <button onclick="jumpToTarget()" id="wave-start-btn">🎯 Wave Start</button>
+        </div>
+    </div>
+
+    <script>
+        // Minimal Streamlit Component Messaging Bridge
+        function sendMessageToStreamlitClient(type, data) {
+            var outData = Object.assign({ isStreamlitMessage: true, type: type }, data);
+            window.parent.postMessage(outData, "*");
+        }
+        function setComponentReady() {
+            sendMessageToStreamlitClient("streamlit:componentReady", { apiVersion: 1 });
+        }
+        function setFrameHeight(height) {
+            sendMessageToStreamlitClient("streamlit:setFrameHeight", { height: height });
+        }
+        function setComponentValue(value) {
+            sendMessageToStreamlitClient("streamlit:setComponentValue", { value: value });
+        }
+
+        var player = null;
+        var currentVideoId = null;
+        var targetSec = 0.0;
+        var waveStartSec = 0.0;
+        var wslMarkers = [];
+        var userTags = [];
+        var ytApiReady = false;
+        var pendingRenderArgs = null;
+        var timerInterval = null;
+
+        var tag = document.createElement('script');
+        tag.src = "https://www.youtube.com/iframe_api";
+        var firstScriptTag = document.getElementsByTagName('script')[0];
+        firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+
+        function onYouTubeIframeAPIReady() {
+            ytApiReady = true;
+            if (pendingRenderArgs) {
+                initOrUpdatePlayer(pendingRenderArgs);
+                pendingRenderArgs = null;
+            }
+        }
+
+        window.addEventListener("message", function(event) {
+            if (event.data.type !== "streamlit:render") return;
+            var args = event.data.args;
+            if (!ytApiReady) {
+                pendingRenderArgs = args;
+            } else {
+                initOrUpdatePlayer(args);
+            }
+            setFrameHeight(575);
+        });
+
+        function initOrUpdatePlayer(args) {
+            var newVid = args.yt_id;
+            var newTargetSec = parseFloat(args.jump_target_sec || 0);
+            waveStartSec = parseFloat(args.wave_start_sec || 0);
+            wslMarkers = JSON.parse(args.wsl_json || "[]");
+            userTags = JSON.parse(args.tag_json || "[]");
+
+            document.getElementById('wave-start-btn').innerText = "🎯 Wave Start (" + newTargetSec.toFixed(1) + "s)";
+
+            if (!player) {
+                currentVideoId = newVid;
+                targetSec = newTargetSec;
+                player = new YT.Player('youtube-player', {
+                    height: '340',
+                    width: '100%',
+                    videoId: currentVideoId,
+                    playerVars: {
+                        'start': Math.floor(targetSec),
+                        'autoplay': 0,
+                        'controls': 1,
+                        'rel': 0
+                    },
+                    events: {
+                        'onReady': onPlayerReady,
+                        'onStateChange': onPlayerStateChange
+                    }
+                });
+            } else {
+                if (currentVideoId !== newVid) {
+                    currentVideoId = newVid;
+                    targetSec = newTargetSec;
+                    player.cueVideoById({ videoId: currentVideoId, startSeconds: targetSec });
+                } else if (Math.abs(targetSec - newTargetSec) > 0.05) {
+                    targetSec = newTargetSec;
+                    if (player.seekTo) {
+                        player.seekTo(targetSec, true);
+                    }
+                }
+                buildTimeline();
+            }
+        }
+
+        function onPlayerReady(event) {
+            if (timerInterval) clearInterval(timerInterval);
+            timerInterval = setInterval(updateTimerDisplay, 200);
+            buildTimeline();
+            setFrameHeight(575);
+        }
+
+        function onPlayerStateChange(event) {
+            var btn = document.getElementById('play-btn');
+            if (event.data == YT.PlayerState.PLAYING) {
+                btn.innerText = "⏸ Pause";
+            } else {
+                btn.innerText = "▶ Play";
+            }
+        }
+
+        function buildTimeline() {
+            var clipStart = Math.max(0, waveStartSec - 1.0);
+            var clipEnd = waveStartSec + 30.0;
+
+            if (userTags.length > 0) {
+                var maxTag = Math.max(...userTags.map(t => t.time));
+                if (maxTag > clipEnd) clipEnd = maxTag + 3.0;
+            }
+
+            var lineTrace = {
+                x: [clipStart, clipEnd],
+                y: [0, 0],
+                mode: 'lines',
+                line: { color: '#B8DDE1', width: 5 },
+                hoverinfo: 'skip',
+                showlegend: false
+            };
+
+            var waveStartTrace = {
+                x: [waveStartSec],
+                y: [0],
+                mode: 'markers',
+                marker: { size: 14, color: '#003789', symbol: 'line-ns-open', line: { width: 3, color: '#3b82f6' } },
+                text: ["Wave Start (" + waveStartSec.toFixed(1) + "s)"],
+                hoverinfo: 'text',
+                showlegend: false
+            };
+
+            var wslTrace = {
+                x: wslMarkers.map(m => m.time),
+                y: wslMarkers.map(() => 0),
+                mode: 'markers',
+                marker: { size: 12, color: '#9b59b6', symbol: 'square' },
+                text: wslMarkers.map(m => m.label),
+                hoverinfo: 'text',
+                name: 'WSL Markers'
+            };
+
+            var tagTrace = {
+                x: userTags.map(t => t.time),
+                y: userTags.map(() => 0),
+                mode: 'markers+text',
+                marker: { size: 14, color: userTags.map(t => t.color), symbol: 'diamond' },
+                text: userTags.map((t, idx) => "#" + (idx + 1)),
+                textposition: 'top center',
+                textfont: { color: 'white', size: 11 },
+                hovertext: userTags.map(t => t.label),
+                hoverinfo: 'text',
+                name: 'User Tags'
+            };
+
+            // Filter Air and Barrel manoeuvres for unique sub-markers underneath on the timeline
+            var specialTags = userTags.filter(t => t.category === 'air' || t.category === 'tube' || t.category === 'barrel');
+            var specialTrace = {
+                x: specialTags.map(t => t.time),
+                y: specialTags.map(() => -0.55),
+                mode: 'markers+text',
+                marker: {
+                    size: 13,
+                    color: specialTags.map(t => t.category === 'air' ? '#00E5FF' : '#38BDF8'),
+                    symbol: specialTags.map(t => t.category === 'air' ? 'triangle-up' : 'circle-open-dot'),
+                    line: { width: 2, color: '#ffffff' }
+                },
+                text: specialTags.map(t => t.category === 'air' ? '✈️ AIR' : '🌊 BBL'),
+                textposition: 'bottom center',
+                textfont: { color: '#7dd3fc', size: 10 },
+                hovertext: specialTags.map(t => (t.category === 'air' ? '✈️ Aerial: ' : '🌊 Barrel: ') + t.label),
+                hoverinfo: 'text',
+                name: 'Air / Barrel'
+            };
+
+            var data = [lineTrace, waveStartTrace];
+            if (wslMarkers.length > 0) data.push(wslTrace);
+            if (userTags.length > 0) data.push(tagTrace);
+            if (specialTags.length > 0) data.push(specialTrace);
+
+            var layout = {
+                height: 140,
+                margin: { l: 20, r: 20, t: 10, b: 28 },
+                xaxis: {
+                    title: { text: '⚡ Click any marker to jump 0.5s before timestamp  |  Sub-markers: ✈️ Air / 🌊 Barrel', font: { size: 11, color: '#b8dde1' } },
+                    range: [clipStart - 2, clipEnd + 2],
+                    showgrid: true,
+                    gridcolor: '#262730'
+                },
+                yaxis: { visible: false, range: [-1.15, 0.9] },
+                plot_bgcolor: 'rgba(0,0,0,0)',
+                paper_bgcolor: 'rgba(0,0,0,0)',
+                showlegend: false
+            };
+
+            Plotly.react('timeline-plot', data, layout, {responsive: true, displayModeBar: false});
+
+            var plotElem = document.getElementById('timeline-plot');
+            plotElem.removeAllListeners && plotElem.removeAllListeners('plotly_click');
+            plotElem.on('plotly_click', function(data) {
+                if (data.points && data.points.length > 0) {
+                    var clickedTime = data.points[0].x;
+                    var targetSeek = Math.max(0, clickedTime - 0.5);
+                    if (player && player.seekTo) {
+                        player.seekTo(targetSeek, true);
+                        player.playVideo();
+                    }
+                }
+            });
+        }
+
+        function jumpToTarget() {
+            if (player && player.seekTo) {
+                player.seekTo(targetSec, true);
+                player.pauseVideo();
+            }
+        }
+
+        function togglePlay() {
+            if (player && player.getPlayerState) {
+                var state = player.getPlayerState();
+                if (state == YT.PlayerState.PLAYING) {
+                    player.pauseVideo();
+                } else {
+                    player.playVideo();
+                }
+            }
+        }
+
+        function seekBy(seconds) {
+            if (player && player.getCurrentTime) {
+                var t = Math.max(0, player.getCurrentTime() + seconds);
+                player.seekTo(t, true);
+                updateTimerDisplay();
+            }
+        }
+
+        function updateTimerDisplay() {
+            if (player && player.getCurrentTime) {
+                var t = player.getCurrentTime();
+                var m = Math.floor(t / 60);
+                var s = Math.floor(t % 60);
+                var ms = Math.floor((t % 1) * 10);
+                document.getElementById('time-display').innerText =
+                    "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + "." + ms + " (" + t.toFixed(1) + "s)";
+            }
+        }
+
+        function tagManoeuvreNow() {
+            if (player && player.getCurrentTime) {
+                player.pauseVideo();
+                var t = parseFloat(player.getCurrentTime().toFixed(1));
+                var btn = document.getElementById('tag-now-btn');
+                btn.innerText = "✅ Tagged (" + t.toFixed(1) + "s)! Saving...";
+                setTimeout(function() {
+                    btn.innerText = "➕ Tag Manoeuvre Here";
+                }, 1500);
+                setComponentValue({
+                    action: "tag_manoeuvre",
+                    timestamp: t,
+                    nonce: Date.now()
+                });
+            }
+        }
+
+        setComponentReady();
+    </script>
+</body>
+</html>
+"""
+    with open(index_path, "w", encoding="utf-8") as f:
+        f.write(html_code)
+
+    return components.declare_component("yt_surf_tagger", path=comp_dir)
+
+
+yt_surf_tagger = get_yt_tagger_component()
+
+
 def render_interactive_youtube_player_with_timeline(
-        url, start_sec, tags_df, wsl_markers_df, wave_score
+    url, start_sec, tags_df, wsl_markers_df, wave_id
 ):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
-        return
+        return None
 
     jump_target_sec = max(0.0, float(start_sec) - 1.0)
 
-    # Prepare data for JavaScript
     wsl_data = []
     if not wsl_markers_df.empty:
         for _, r in wsl_markers_df.iterrows():
@@ -163,6 +507,11 @@ def render_interactive_youtube_player_with_timeline(
     tag_data = []
     if not tags_df.empty:
         for i, (_, r) in enumerate(tags_df.iterrows()):
+            cat_str = (
+                str(r["manoeuvre_category"]).strip().lower()
+                if pd.notna(r.get("manoeuvre_category"))
+                else ""
+            )
             tag_data.append(
                 {
                     "time": float(r["tagged_at_sec"]),
@@ -176,235 +525,21 @@ def render_interactive_youtube_player_with_timeline(
                             else "#F39C12"
                         )
                     ),
+                    "category": cat_str,
                     "type": "tag",
                 }
             )
 
-    wsl_json = json.dumps(wsl_data)
-    tag_json = json.dumps(tag_data)
-
-    youtube_html = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
-        <style>
-            body {{ font-family: sans-serif; margin: 0; background: #0e1117; color: white; text-align: center; }}
-            #player-container {{ position: relative; width: 100%; max-width: 750px; margin: 0 auto; }}
-            #controls {{ margin-top: 10px; display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }}
-            button {{
-                background-color: #262730; color: white; border: 1px solid #4f4f55; padding: 8px 14px;
-                font-size: 13px; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;
-            }}
-            button:hover {{ background-color: #3f404a; border-color: #ff4b4b; }}
-            #play-btn {{ background-color: #003789; border-color: #004ac9; }}
-            #capture-btn {{ background-color: #ff4b4b; border-color: #ff2121; }}
-            #time-display {{ font-size: 15px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }}
-            #timeline-plot {{ width: 100%; height: 120px; margin-top: 10px; cursor: pointer; }}
-        </style>
-    </head>
-    <body>
-        <div id="player-container">
-            <div id="time-display">▶ Player Ready</div>
-            <div id="youtube-player"></div>
-
-            <div id="timeline-plot"></div>
-
-            <div id="controls">
-                <button id="play-btn" onclick="togglePlay()">▶ Play / Pause</button>
-                <button onclick="seekBy(-1.0)">⏪ -1s</button>
-                <button onclick="seekBy(1.0)">+1s ⏩</button>
-                <button id="capture-btn" onclick="captureTimeToClipboard()">📍 Copy Current Time</button>
-                <button onclick="jumpToTarget()">🎯 Wave Start ({float(jump_target_sec):.1f}s)</button>
-            </div>
-        </div>
-
-        <script>
-            var player;
-            var targetSec = {float(jump_target_sec)};
-            var waveStartSec = {float(start_sec)};
-            var wslMarkers = {wsl_json};
-            var userTags = {tag_json};
-            var isPlaying = false;
-
-            var tag = document.createElement('script');
-            tag.src = "https://www.youtube.com/iframe_api";
-            var firstScriptTag = document.getElementsByTagName('script')[0];
-            firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
-
-            function onYouTubeIframeAPIReady() {{
-                player = new YT.Player('youtube-player', {{
-                    height: '340',
-                    width: '100%',
-                    videoId: '{yt_id}',
-                    playerVars: {{
-                        'start': Math.floor(targetSec),
-                        'autoplay': 0,
-                        'controls': 1,
-                        'rel': 0
-                    }},
-                    events: {{
-                        'onReady': onPlayerReady,
-                        'onStateChange': onPlayerStateChange
-                    }}
-                }});
-            }}
-
-            function onPlayerReady(event) {{
-                setInterval(updateTimerDisplay, 300);
-                buildTimeline();
-            }}
-
-            function buildTimeline() {{
-                var clipStart = Math.max(0, waveStartSec - 1.0);
-                var clipEnd = waveStartSec + 30.0;
-
-                if (userTags.length > 0) {{
-                    var maxTag = Math.max(...userTags.map(t => t.time));
-                    if (maxTag > clipEnd) clipEnd = maxTag + 3.0;
-                }}
-
-                var lineTrace = {{
-                    x: [clipStart, clipEnd],
-                    y: [0, 0],
-                    mode: 'lines',
-                    line: {{ color: '#B8DDE1', width: 5 }},
-                    hoverinfo: 'skip',
-                    showlegend: false
-                }};
-
-                var waveStartTrace = {{
-                    x: [waveStartSec],
-                    y: [0],
-                    mode: 'markers',
-                    marker: {{ size: 14, color: '#003789', symbol: 'line-ns-open' }},
-                    text: ["Wave Start"],
-                    hoverinfo: 'text',
-                    showlegend: false
-                }};
-
-                var wslTrace = {{
-                    x: wslMarkers.map(m => m.time),
-                    y: wslMarkers.map(() => 0),
-                    mode: 'markers',
-                    marker: {{ size: 12, color: '#9b59b6', symbol: 'square' }},
-                    text: wslMarkers.map(m => m.label),
-                    hoverinfo: 'text',
-                    name: 'WSL Markers'
-                }};
-
-                var tagTrace = {{
-                    x: userTags.map(t => t.time),
-                    y: userTags.map(() => 0),
-                    mode: 'markers+text',
-                    marker: {{ size: 15, color: userTags.map(t => t.color), symbol: 'diamond' }},
-                    text: userTags.map((t, idx) => "#" + (idx + 1)),
-                    textposition: 'top center',
-                    textfont: {{ color: 'white', size: 11 }},
-                    hovertext: userTags.map(t => t.label),
-                    hoverinfo: 'text',
-                    name: 'User Tags'
-                }};
-
-                var data = [lineTrace, waveStartTrace];
-                if (wslMarkers.length > 0) data.push(wslTrace);
-                if (userTags.length > 0) data.push(tagTrace);
-
-                var layout = {{
-                    height: 110,
-                    margin: {{ l: 20, r: 20, t: 10, b: 25 }},
-                    xaxis: {{
-                        title: {{ text: '⚡ Click marker to jump 0.5s before timestamp', font: {{ size: 11, color: '#b8dde1' }} }},
-                        range: [clipStart - 2, clipEnd + 2],
-                        showgrid: true,
-                        gridcolor: '#262730'
-                    }},
-                    yaxis: {{ visible: false, range: [-1, 1.5] }},
-                    plot_bgcolor: 'rgba(0,0,0,0)',
-                    paper_bgcolor: 'rgba(0,0,0,0)',
-                    showlegend: false
-                }};
-
-                Plotly.newPlot('timeline-plot', data, layout, {{responsive: true, displayModeBar: false}});
-
-                // Click event listener: jumps to 0.5s before the clicked marker time
-                document.getElementById('timeline-plot').on('plotly_click', function(data){{
-                    if(data.points && data.points.length > 0){{
-                        var clickedTime = data.points[0].x;
-                        var targetSeek = Math.max(0, clickedTime - 0.5);
-                        if(player && player.seekTo) {{
-                            player.seekTo(targetSeek, true);
-                            player.playVideo();
-                        }}
-                    }}
-                }});
-            }}
-
-            function jumpToTarget() {{
-                if (player && player.seekTo) {{
-                    player.seekTo(targetSec, true);
-                    player.pauseVideo();
-                }}
-            }}
-
-            function onPlayerStateChange(event) {{
-                if (event.data == YT.PlayerState.PLAYING) {{
-                    isPlaying = true;
-                    document.getElementById('play-btn').innerText = "⏸ Pause";
-                }} else {{
-                    isPlaying = false;
-                    document.getElementById('play-btn').innerText = "▶ Play";
-                }}
-            }}
-
-            function togglePlay() {{
-                if (player && player.getPlayerState) {{
-                    var state = player.getPlayerState();
-                    if (state == YT.PlayerState.PLAYING) {{
-                        player.pauseVideo();
-                    }} else {{
-                        player.playVideo();
-                    }}
-                }}
-            }}
-
-            function seekBy(seconds) {{
-                if (player && player.getCurrentTime) {{
-                    var t = player.getCurrentTime() + seconds;
-                    player.seekTo(t, true);
-                }}
-            }}
-
-            function updateTimerDisplay() {{
-                if (player && player.getCurrentTime) {{
-                    var t = player.getCurrentTime();
-                    var m = Math.floor(t / 60);
-                    var s = Math.floor(t % 60);
-                    var ms = Math.floor((t % 1) * 10);
-                    document.getElementById('time-display').innerText = 
-                        "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + "." + ms + " (" + t.toFixed(1) + "s)";
-                }}
-            }}
-
-            function captureTimeToClipboard() {{
-                if (player && player.getCurrentTime) {{
-                    var t = player.getCurrentTime().toFixed(1);
-                    navigator.clipboard.writeText(t).then(function() {{
-                        var btn = document.getElementById('capture-btn');
-                        btn.innerText = "✅ Copied (" + t + "s)!";
-                        setTimeout(function() {{
-                            btn.innerText = "📍 Copy Current Time";
-                        }}, 2000);
-                    }}).catch(function(err) {{
-                        alert("Clipboard error: " + err);
-                    }});
-                }}
-            }}
-        </script>
-    </body>
-    </html>
-    """
-    components.html(youtube_html, height=540, scrolling=False)
+    component_event = yt_surf_tagger(
+        yt_id=yt_id,
+        jump_target_sec=float(jump_target_sec),
+        wave_start_sec=float(start_sec),
+        wsl_json=json.dumps(wsl_data),
+        tag_json=json.dumps(tag_data),
+        key=f"yt_player_wave_{wave_id}",
+        default=None,
+    )
+    return component_event
 
 
 # -------------------------------------------------------------
@@ -569,10 +704,10 @@ else:
         selected_wave_id = None
     else:
         comp_df["label"] = (
-                comp_df["competition_name"]
-                + " (ID: "
-                + comp_df["competition_id"].astype(str)
-                + ")"
+            comp_df["competition_name"]
+            + " (ID: "
+            + comp_df["competition_id"].astype(str)
+            + ")"
         )
         comp_map = dict(zip(comp_df["label"], comp_df["competition_id"]))
         comp_labels = list(comp_map.keys())
@@ -615,13 +750,13 @@ else:
             selected_wave_id = None
         else:
             round_df["label"] = (
-                    round_df["round_name"]
-                    + round_df["round_division"]
-                    .fillna("")
-                    .apply(lambda x: f" ({x})" if x else "")
-                    + " [Round ID: "
-                    + round_df["round_id"].astype(str)
-                    + "]"
+                round_df["round_name"]
+                + round_df["round_division"]
+                .fillna("")
+                .apply(lambda x: f" ({x})" if x else "")
+                + " [Round ID: "
+                + round_df["round_id"].astype(str)
+                + "]"
             )
             round_map = dict(zip(round_df["label"], round_df["round_id"]))
             round_labels = list(round_map.keys())
@@ -674,14 +809,14 @@ else:
             else:
                 heat_df["label"] = heat_df.apply(
                     lambda r: (
-                            f"Heat {r['heat_number']}"
-                            + (
-                                f" ({r['heat_label']})"
-                                if pd.notna(r["heat_label"])
-                                   and str(r["heat_label"]).strip()
-                                else ""
-                            )
-                            + f" [Heat ID: {r['heat_id']}]"
+                        f"Heat {r['heat_number']}"
+                        + (
+                            f" ({r['heat_label']})"
+                            if pd.notna(r["heat_label"])
+                            and str(r["heat_label"]).strip()
+                            else ""
+                        )
+                        + f" [Heat ID: {r['heat_id']}]"
                     ),
                     axis=1,
                 )
@@ -729,11 +864,11 @@ else:
                     selected_wave_id = None
                 else:
                     surfer_df["label"] = (
-                            surfer_df["surfer_name"]
-                            + surfer_df["jersey_colour"]
-                            .fillna("")
-                            .apply(lambda x: f" [{x}]" if x else "")
-                            + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
+                        surfer_df["surfer_name"]
+                        + surfer_df["jersey_colour"]
+                        .fillna("")
+                        .apply(lambda x: f" [{x}]" if x else "")
+                        + f" [Surfer ID: {surfer_df['surfer_id']}, HS ID: {surfer_df['heat_surfer_id']}]"
                     )
                     surfer_map = dict(
                         zip(surfer_df["label"], surfer_df["heat_surfer_id"])
@@ -800,42 +935,52 @@ else:
                     else:
                         wave_df["label"] = wave_df.apply(
                             lambda r: (
-                                    f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
-                                    f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
-                                    + (" ⭐" if r.get("is_counted") else "")
-                                    + (
-                                        f" [{r['front_back_side']}]"
-                                        if pd.notna(r.get("front_back_side"))
-                                           and str(r.get("front_back_side")).strip()
-                                        else ""
-                                    )
+                                f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
+                                f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
+                                + (" ⭐" if r.get("is_counted") else "")
+                                + (
+                                    f" [{r['front_back_side']}]"
+                                    if pd.notna(r.get("front_back_side"))
+                                    and str(r.get("front_back_side")).strip()
+                                    else ""
+                                )
                             ),
                             axis=1,
                         )
-                        wave_map = dict(zip(wave_df["label"], wave_df["wave_id"]))
-                        wave_labels = list(wave_map.keys())
-
-                        curr_wave_label = st.session_state.get(
-                            "filter_sel_wave_label", wave_labels[0]
+                        # Keyed by wave_id (int) rather than label string so editing direction/priority
+                        # never invalidates the selectbox selection or jumps back to Wave #1!
+                        wave_id_list = [int(x) for x in wave_df["wave_id"].tolist()]
+                        wave_id_to_label = dict(
+                            zip(wave_id_list, wave_df["label"].tolist())
                         )
-                        if curr_wave_label not in wave_labels:
-                            curr_wave_label = wave_labels[0]
 
-                        sel_wave_label = st.sidebar.selectbox(
+                        curr_wave_id = st.session_state.get(
+                            "filter_sel_wave_id", wave_id_list[0]
+                        )
+                        if curr_wave_id not in wave_id_list:
+                            curr_wave_id = wave_id_list[0]
+
+                        selected_wave_id = st.sidebar.selectbox(
                             "5. Wave (Score)",
-                            wave_labels,
-                            index=wave_labels.index(curr_wave_label),
-                            key="filter_sel_wave_label",
+                            options=wave_id_list,
+                            format_func=lambda wid: wave_id_to_label.get(
+                                wid, str(wid)
+                            ),
+                            index=wave_id_list.index(curr_wave_id),
+                            key="filter_sel_wave_id",
                         )
-                        selected_wave_id = wave_map[sel_wave_label]
                         current_wave = wave_df[
                             wave_df["wave_id"] == selected_wave_id
-                            ].iloc[0]
+                        ].iloc[0]
 
 st.sidebar.divider()
 view_mode = st.sidebar.radio(
     "App Mode",
-    ["🎯 Notational Tagger", "📊 Audit Log & Export"],
+    [
+        "🎯 Notational Tagger",
+        "📈 Notation Coverage & Wave Tracker",
+        "📊 Audit Log & Export",
+    ],
     key="filter_view_mode",
 )
 
@@ -849,6 +994,27 @@ if view_mode == "🎯 Notational Tagger":
         )
         st.stop()
 
+    # Re-fetch fresh wave details directly by wave_id to guarantee top display is 100% in sync
+    fresh_wave_df = run_query(
+        """
+        SELECT w.wave_id, w.wave_number, w.score, w.priority_status,
+               w.front_back_side, w.is_counted, w.video_url AS raw_video_url,
+               w.wave_timestamp_sec AS raw_wave_ts
+        FROM public.wave_table w
+        WHERE w.wave_id = %s;
+        """,
+        (int(selected_wave_id),),
+    )
+    if not fresh_wave_df.empty:
+        fw = fresh_wave_df.iloc[0]
+        current_wave["priority_status"] = fw["priority_status"]
+        current_wave["front_back_side"] = fw["front_back_side"]
+        current_wave["is_counted"] = fw["is_counted"]
+        if pd.notna(fw["raw_video_url"]) and str(fw["raw_video_url"]).strip():
+            current_wave["video_url"] = fw["raw_video_url"]
+        if pd.notna(fw["raw_wave_ts"]):
+            current_wave["wave_timestamp_sec"] = fw["raw_wave_ts"]
+
     wave_ts = (
         float(current_wave["wave_timestamp_sec"])
         if pd.notna(current_wave["wave_timestamp_sec"])
@@ -859,8 +1025,8 @@ if view_mode == "🎯 Notational Tagger":
     )
 
     if (
-            "scrub_time" not in st.session_state
-            or st.session_state.get("last_wave_id") != selected_wave_id
+        "scrub_time" not in st.session_state
+        or st.session_state.get("last_wave_id") != selected_wave_id
     ):
         st.session_state["scrub_time"] = wave_ts
         st.session_state["last_wave_id"] = selected_wave_id
@@ -869,19 +1035,19 @@ if view_mode == "🎯 Notational Tagger":
     bracket_disp = (
         str(current_wave["bracket_name"]).strip()
         if pd.notna(current_wave.get("bracket_name"))
-           and str(current_wave.get("bracket_name")).strip()
+        and str(current_wave.get("bracket_name")).strip()
         else str(current_wave.get("round_name", "N/A"))
     )
     heat_lbl_disp = (
         str(current_wave["heat_label"]).strip()
         if pd.notna(current_wave.get("heat_label"))
-           and str(current_wave.get("heat_label")).strip()
+        and str(current_wave.get("heat_label")).strip()
         else f"Heat {current_wave.get('heat_number', 'N/A')}"
     )
     jersey_disp = (
         f" ({current_wave['jersey_colour']})"
         if pd.notna(current_wave.get("jersey_colour"))
-           and str(current_wave.get("jersey_colour")).strip()
+        and str(current_wave.get("jersey_colour")).strip()
         else ""
     )
 
@@ -892,20 +1058,23 @@ if view_mode == "🎯 Notational Tagger":
         f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}`"
     )
 
-    # Header Metrics Bar
+    # Header Metrics Bar (Using parse_priority_bool so numpy.bool_ evaluates properly!)
     fb_side = (
         str(current_wave["front_back_side"]).strip()
         if pd.notna(current_wave.get("front_back_side"))
-           and str(current_wave.get("front_back_side")).strip()
+        and str(current_wave.get("front_back_side")).strip()
         else "N/A"
     )
-    is_cnt_str = "Yes ⭐" if bool(current_wave.get("is_counted")) else "No"
+    is_cnt_str = (
+        "Yes ⭐"
+        if pd.notna(current_wave.get("is_counted"))
+        and bool(current_wave.get("is_counted"))
+        else "No"
+    )
 
-    prio_status_val = current_wave.get("priority_status")
+    prio_bool = parse_priority_bool(current_wave.get("priority_status"))
     prio_disp = (
-        "Yes"
-        if prio_status_val is True
-        else ("No" if prio_status_val is False else "None")
+        "Yes" if prio_bool is True else ("No" if prio_bool is False else "None")
     )
 
     m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
@@ -956,37 +1125,40 @@ if view_mode == "🎯 Notational Tagger":
         )
         ORDER BY ham.marker_timestamp_sec ASC;
     """,
-        (int(current_wave["heat_id"]), int(current_wave["surfer_id"]), str(video_url)),
+        (
+            int(current_wave["heat_id"]),
+            int(current_wave["surfer_id"]),
+            str(video_url),
+        ),
     )
 
     wave_specific_markers_df = pd.DataFrame()
     if not wsl_markers_df.empty:
         score_match_mask = (
-                wsl_markers_df["score"].notna()
-                & pd.notna(current_wave["score"])
-                & (
-                        wsl_markers_df["score"].astype(float).round(2)
-                        == round(float(current_wave["score"]), 2)
-                )
-                & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
+            wsl_markers_df["score"].notna()
+            & pd.notna(current_wave["score"])
+            & (
+                wsl_markers_df["score"].astype(float).round(2)
+                == round(float(current_wave["score"]), 2)
+            )
+            & ((wsl_markers_df["marker_timestamp_sec"] - wave_ts).abs() <= 45)
         )
         window_mask = (
-                              wsl_markers_df["marker_timestamp_sec"] >= wave_ts - 5
-                      ) & (wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35)
+            wsl_markers_df["marker_timestamp_sec"] >= wave_ts - 5
+        ) & (wsl_markers_df["marker_timestamp_sec"] <= wave_ts + 35)
         wave_specific_markers_df = wsl_markers_df[
             score_match_mask | window_mask
-            ].copy()
+        ].copy()
         if wave_specific_markers_df.empty:
             if pd.notna(current_wave["score"]):
                 wave_specific_markers_df = wsl_markers_df[
                     wsl_markers_df["score"].notna()
                     & (
-                            wsl_markers_df["score"].astype(float).round(2)
-                            == round(float(current_wave["score"]), 2)
+                        wsl_markers_df["score"].astype(float).round(2)
+                        == round(float(current_wave["score"]), 2)
                     )
-                    ].copy()
+                ].copy()
 
-    # Pre-calculate clip bounds for forms/editors
     clip_start = max(0.0, wave_ts - 1.0)
     clip_end = wave_ts + 30.0
     if not tags_df.empty:
@@ -997,97 +1169,88 @@ if view_mode == "🎯 Notational Tagger":
 
     with col_vid:
         st.subheader("📺 Interactive Video Player & Timeline")
+        st.caption(
+            "💡 Click **➕ Tag Manoeuvre Here** directly under the video to automatically log the live video timestamp in one click."
+        )
 
-        # Renders the YouTube player and interactive timeline together in HTML
-        render_interactive_youtube_player_with_timeline(
+        # Render bidirectional component & handle one-click tagging event
+        player_event = render_interactive_youtube_player_with_timeline(
             video_url,
             st.session_state["scrub_time"],
             tags_df,
             wsl_markers_df,
-            current_wave["score"],
+            selected_wave_id,
         )
 
-        st.markdown(
-            "### ⚡ Quick Tagging Panel *(Click 'Copy Current Time' above, then Paste here)*"
-        )
-
-        c_input, c_btn = st.columns([1.3, 1.7])
-        with c_input:
-            manual_time_input = st.number_input(
-                "Scrub Time (sec) — Paste timestamp here",
-                value=float(st.session_state["scrub_time"]),
-                min_value=0.0,
-                step=0.5,
-                format="%.1f",
-            )
-            if manual_time_input != st.session_state["scrub_time"]:
-                st.session_state["scrub_time"] = manual_time_input
-
-        with c_btn:
-            st.markdown("<br>", unsafe_allow_html=True)
-            if st.button(
-                    f"➕ Tag Manoeuvre at {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)",
-                    use_container_width=True,
-                    type="primary",
+        if (
+            isinstance(player_event, dict)
+            and player_event.get("action") == "tag_manoeuvre"
+        ):
+            event_nonce = player_event.get("nonce")
+            if (
+                event_nonce
+                and st.session_state.get("last_processed_tag_nonce")
+                != event_nonce
             ):
+                st.session_state["last_processed_tag_nonce"] = event_nonce
+                clicked_ts = float(player_event.get("timestamp", wave_ts))
+                st.session_state["scrub_time"] = clicked_ts
                 new_tag_id = execute_commit(
                     """
                     INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
                     VALUES (%s, %s, NOW(), FALSE)
                     RETURNING tag_id;
                 """,
-                    (int(selected_wave_id), float(st.session_state["scrub_time"])),
+                    (int(selected_wave_id), clicked_ts),
                     fetch_one=True,
                 )
                 st.session_state["selected_tag_id"] = str(new_tag_id)
-                st.success(
-                    f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!"
+                st.toast(
+                    f"✅ Tagged new manoeuvre at {format_mmss(clicked_ts)} ({clicked_ts:.1f}s)!"
                 )
                 st.rerun()
 
-        # Step Adjustment Buttons
-        j1, j2, j3, j4, j5, j6 = st.columns(6)
-        with j1:
-            if st.button("⏪ -5s", use_container_width=True):
-                st.session_state["scrub_time"] = max(
-                    0.0, st.session_state["scrub_time"] - 5.0
+        with st.expander("⏱️ Manual Timestamp Tagging / Fine Scrubbing"):
+            c_input, c_btn = st.columns([1.3, 1.7])
+            with c_input:
+                manual_time_input = st.number_input(
+                    "Scrub Time (sec)",
+                    value=float(st.session_state["scrub_time"]),
+                    min_value=0.0,
+                    step=0.5,
+                    format="%.1f",
                 )
-                st.rerun()
-        with j2:
-            if st.button("◀ -1s", use_container_width=True):
-                st.session_state["scrub_time"] = max(
-                    0.0, st.session_state["scrub_time"] - 1.0
-                )
-                st.rerun()
-        with j3:
-            if st.button("◀ -0.5s", use_container_width=True):
-                st.session_state["scrub_time"] = max(
-                    0.0, st.session_state["scrub_time"] - 0.5
-                )
-                st.rerun()
-        with j4:
-            if st.button("+0.5s ▶", use_container_width=True):
-                st.session_state["scrub_time"] = (
-                        st.session_state["scrub_time"] + 0.5
-                )
-                st.rerun()
-        with j5:
-            if st.button("+1s ▶", use_container_width=True):
-                st.session_state["scrub_time"] = (
-                        st.session_state["scrub_time"] + 1.0
-                )
-                st.rerun()
-        with j6:
-            if st.button("+5s ⏩", use_container_width=True):
-                st.session_state["scrub_time"] = (
-                        st.session_state["scrub_time"] + 5.0
-                )
-                st.rerun()
+                if manual_time_input != st.session_state["scrub_time"]:
+                    st.session_state["scrub_time"] = manual_time_input
+
+            with c_btn:
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button(
+                    f"➕ Tag at Manual Time {format_mmss(st.session_state['scrub_time'])} ({st.session_state['scrub_time']:.1f}s)",
+                    use_container_width=True,
+                ):
+                    new_tag_id = execute_commit(
+                        """
+                        INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
+                        VALUES (%s, %s, NOW(), FALSE)
+                        RETURNING tag_id;
+                    """,
+                        (
+                            int(selected_wave_id),
+                            float(st.session_state["scrub_time"]),
+                        ),
+                        fetch_one=True,
+                    )
+                    st.session_state["selected_tag_id"] = str(new_tag_id)
+                    st.success(
+                        f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!"
+                    )
+                    st.rerun()
 
         with st.expander(
-                "⚙️ Edit Wave Details (Direction, Priority, URL, Timestamp)"
+            "⚙️ Edit Wave Details (Direction, Priority, URL, Timestamp)"
         ):
-            with st.form("update_wave_details"):
+            with st.form(f"update_wave_details_{selected_wave_id}"):
                 fb_options = ["", "frontside", "backside"]
                 current_fb = (
                     str(current_wave.get("front_back_side") or "")
@@ -1111,11 +1274,13 @@ if view_mode == "🎯 Notational Tagger":
                     "Yes (True)",
                     "No (False)",
                 ]
-                curr_prio = current_wave.get("priority_status")
+                curr_prio_bool = parse_priority_bool(
+                    current_wave.get("priority_status")
+                )
                 curr_prio_idx = (
                     1
-                    if curr_prio is True
-                    else (2 if curr_prio is False else 0)
+                    if curr_prio_bool is True
+                    else (2 if curr_prio_bool is False else 0)
                 )
                 new_prio_sel = st.selectbox(
                     "Priority Status",
@@ -1135,14 +1300,17 @@ if view_mode == "🎯 Notational Tagger":
                     db_prio = (
                         True
                         if new_prio_sel == "Yes (True)"
-                        else (
-                            False
-                            if new_prio_sel == "No (False)"
-                            else None
-                        )
+                        else (False if new_prio_sel == "No (False)" else None)
                     )
                     execute_commit(
-                        "UPDATE wave_table SET front_back_side = %s, priority_status = %s, video_url = %s, wave_timestamp_sec = %s WHERE wave_id = %s;",
+                        """
+                        UPDATE public.wave_table
+                        SET front_back_side = %s,
+                            priority_status = %s,
+                            video_url = %s,
+                            wave_timestamp_sec = %s
+                        WHERE wave_id = %s;
+                        """,
                         (
                             new_fb.strip() if new_fb else None,
                             db_prio,
@@ -1151,8 +1319,8 @@ if view_mode == "🎯 Notational Tagger":
                             int(selected_wave_id),
                         ),
                     )
-                    st.cache_resource.clear()
-                    st.success("Wave details updated! Refreshing...")
+                    st.session_state["scrub_time"] = float(new_ts)
+                    st.toast("✅ Wave details updated!")
                     st.rerun()
 
         # Ordered Wave Marker & Manoeuvre Sequence Table
@@ -1208,18 +1376,18 @@ if view_mode == "🎯 Notational Tagger":
                 )
                 spec_parts = []
                 if (
-                        pd.notna(tr.get("aerial_grab"))
-                        and str(tr["aerial_grab"]).strip()
+                    pd.notna(tr.get("aerial_grab"))
+                    and str(tr["aerial_grab"]).strip()
                 ):
                     spec_parts.append(f"Grab: {tr['aerial_grab']}")
                 if (
-                        pd.notna(tr.get("aerial_landing"))
-                        and str(tr["aerial_landing"]).strip()
+                    pd.notna(tr.get("aerial_landing"))
+                    and str(tr["aerial_landing"]).strip()
                 ):
                     spec_parts.append(f"Land: {tr['aerial_landing']}")
                 if (
-                        pd.notna(tr.get("barrel_exit"))
-                        and str(tr["barrel_exit"]).strip()
+                    pd.notna(tr.get("barrel_exit"))
+                    and str(tr["barrel_exit"]).strip()
                 ):
                     spec_parts.append(f"Exit: {tr['barrel_exit']}")
 
@@ -1263,7 +1431,7 @@ if view_mode == "🎯 Notational Tagger":
 
         if tags_df.empty:
             st.info(
-                "No manoeuvres tagged yet. Pause the video, copy the time, and click tag."
+                "No manoeuvres tagged yet. Click '➕ Tag Manoeuvre Here' directly under the video player!"
             )
         else:
             tags_df["display_label"] = [
@@ -1277,8 +1445,8 @@ if view_mode == "🎯 Notational Tagger":
 
             default_idx = 0
             if (
-                    "selected_tag_id" in st.session_state
-                    and st.session_state["selected_tag_id"] in tag_options
+                "selected_tag_id" in st.session_state
+                and st.session_state["selected_tag_id"] in tag_options
             ):
                 default_idx = tag_options.index(
                     st.session_state["selected_tag_id"]
@@ -1294,10 +1462,10 @@ if view_mode == "🎯 Notational Tagger":
 
             active_row = tags_df[
                 tags_df["tag_id"].astype(str) == active_tag_id
-                ].iloc[0]
+            ].iloc[0]
 
             if st.button(
-                    f"▶️ Jump Player to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"
+                f"▶️ Jump Player to Tag Time ({format_mmss(active_row['tagged_at_sec'])})"
             ):
                 st.session_state["scrub_time"] = float(
                     active_row["tagged_at_sec"]
@@ -1312,7 +1480,7 @@ if view_mode == "🎯 Notational Tagger":
                 "SELECT manoeuvre_type_id, name, category FROM manoeuvre_type_table ORDER BY category, name;"
             )
             m_types_df["label"] = (
-                    m_types_df["name"] + " (" + m_types_df["category"] + ")"
+                m_types_df["name"] + " (" + m_types_df["category"] + ")"
             )
             type_options = ["➕ Add New Manoeuvre Type..."] + list(
                 m_types_df["label"]
@@ -1323,7 +1491,7 @@ if view_mode == "🎯 Notational Tagger":
                 matched = m_types_df[
                     m_types_df["manoeuvre_type_id"]
                     == active_row["manoeuvre_type_id"]
-                    ]
+                ]
                 if not matched.empty:
                     lbl = matched.iloc[0]["label"]
                     if lbl in type_options:
@@ -1336,7 +1504,12 @@ if view_mode == "🎯 Notational Tagger":
                 "Manoeuvre Type", options=type_options, index=current_type_idx
             )
 
-            new_type_name, new_type_category, selected_category, selected_m_type_id = (
+            (
+                new_type_name,
+                new_type_category,
+                selected_category,
+                selected_m_type_id,
+            ) = (
                 None,
                 None,
                 None,
@@ -1357,16 +1530,20 @@ if view_mode == "🎯 Notational Tagger":
             else:
                 matched_row = m_types_df[
                     m_types_df["label"] == selected_type_label
-                    ].iloc[0]
+                ].iloc[0]
                 selected_m_type_id = int(matched_row["manoeuvre_type_id"])
                 selected_category = matched_row["category"].lower()
 
             with st.form("manoeuvre_annotation_form"):
+                raw_tag_sec = float(active_row["tagged_at_sec"])
+                min_allowed = min(float(clip_start), raw_tag_sec)
+                max_allowed = max(float(clip_end), raw_tag_sec + 10.0)
+
                 edited_time_sec = st.number_input(
                     "Tagged Video Timestamp (sec)",
-                    min_value=float(clip_start),
-                    max_value=float(clip_end),
-                    value=float(active_row["tagged_at_sec"]),
+                    min_value=min_allowed,
+                    max_value=max_allowed,
+                    value=raw_tag_sec,
                     step=0.1,
                 )
                 st.caption(
@@ -1516,7 +1693,240 @@ if view_mode == "🎯 Notational Tagger":
                     st.rerun()
 
 # -------------------------------------------------------------
-# MODE 2: AUDIT LOG & ANALYTICS VIEW
+# MODE 2: NOTATION COVERAGE & WAVE TRACKER
+# -------------------------------------------------------------
+elif view_mode == "📈 Notation Coverage & Wave Tracker":
+    st.subheader("📈 Competition, Round, Heat & Wave Notation Tracker")
+    st.caption(
+        "Filter across competitions, rounds, heats, surfers, and wave attributes to track notation progress and total manoeuvres per wave."
+    )
+
+    tracker_df = run_query(
+        f"""
+        SELECT
+            c.competition_id,
+            c.competition_name,
+            c.event_year,
+            c.tour,
+            r.round_id,
+            r.round_name,
+            r.round_order,
+            h.heat_id,
+            h.heat_number,
+            s.surfer_id,
+            s.first_name || ' ' || s.last_name AS surfer_name,
+            hs.jersey_colour,
+            w.wave_id,
+            w.wave_number,
+            w.score AS wave_score,
+            w.is_counted,
+            w.front_back_side,
+            w.priority_status,
+            COUNT(v.tag_id) AS total_manoeuvres,
+            COUNT(v.tag_id) FILTER (WHERE LOWER(v.manoeuvre_category) = 'air') AS air_count,
+            COUNT(v.tag_id) FILTER (WHERE LOWER(v.manoeuvre_category) IN ('tube', 'barrel')) AS barrel_count,
+            COUNT(v.tag_id) FILTER (WHERE LOWER(v.manoeuvre_category) = 'turn') AS turn_count,
+            COUNT(v.tag_id) FILTER (WHERE v.completion = 'complete') AS completed_manoeuvres,
+            COUNT(v.tag_id) FILTER (WHERE v.completion = 'incomplete') AS incomplete_manoeuvres,
+            STRING_AGG(COALESCE(v.manoeuvre_name, 'Unassigned'), ' → ' ORDER BY v.tagged_at_sec) AS manoeuvre_sequence
+        FROM public.wave_table w
+        JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
+        JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
+        JOIN public.heat_table h ON hs.heat_id = h.heat_id
+        JOIN public.round_table r ON h.round_id = r.round_id
+        JOIN public.competition_table c ON r.competition_id = c.competition_id
+        LEFT JOIN public.vw_active_wave_manoeuvres v ON v.wave_id = w.wave_id
+        WHERE 1=1 {wave_filter_sql}
+        GROUP BY
+            c.competition_id, c.competition_name, c.event_year, c.tour,
+            r.round_id, r.round_name, r.round_order,
+            h.heat_id, h.heat_number,
+            s.surfer_id, s.first_name, s.last_name, hs.jersey_colour,
+            w.wave_id, w.wave_number, w.score, w.is_counted, w.front_back_side, w.priority_status
+        ORDER BY
+            c.event_year DESC NULLS LAST, c.competition_id DESC,
+            r.round_order ASC NULLS LAST, h.heat_number ASC, surfer_name ASC, w.wave_number ASC;
+        """
+    )
+
+    if tracker_df.empty:
+        st.warning("No waves found matching the current sidebar filter criteria.")
+        st.stop()
+
+    tracker_df["is_notated"] = tracker_df["total_manoeuvres"] > 0
+    tracker_df["notated_status"] = tracker_df["is_notated"].map(
+        {True: "✅ Notated (≥1 Manoeuvre)", False: "⏳ Unnotated (0 Manoeuvres)"}
+    )
+    tracker_df["heat_display"] = "Heat " + tracker_df["heat_number"].astype(str)
+    tracker_df["direction_display"] = (
+        tracker_df["front_back_side"].fillna("Unassigned").replace("", "Unassigned")
+    )
+
+    # Filter Bar
+    with st.expander("🔍 Filter Competitions, Rounds, Heats, Surfers & Notation Status", expanded=True):
+        f1, f2, f3 = st.columns(3)
+        with f1:
+            comp_opts = sorted(tracker_df["competition_name"].dropna().unique())
+            sel_comps = st.multiselect("Competitions", comp_opts, default=[])
+        with f2:
+            df_r = tracker_df[tracker_df["competition_name"].isin(sel_comps)] if sel_comps else tracker_df
+            round_opts = list(df_r["round_name"].dropna().unique())
+            sel_rounds = st.multiselect("Rounds", round_opts, default=[])
+        with f3:
+            df_h = df_r[df_r["round_name"].isin(sel_rounds)] if sel_rounds else df_r
+            heat_opts = list(df_h["heat_display"].dropna().unique())
+            sel_heats = st.multiselect("Heats", heat_opts, default=[])
+
+        f4, f5, f6 = st.columns(3)
+        with f4:
+            df_s = df_h[df_h["heat_display"].isin(sel_heats)] if sel_heats else df_h
+            surfer_opts = sorted(df_s["surfer_name"].dropna().unique())
+            sel_surfers = st.multiselect("Surfers", surfer_opts, default=[])
+        with f5:
+            status_opts = ["✅ Notated (≥1 Manoeuvre)", "⏳ Unnotated (0 Manoeuvres)"]
+            sel_status = st.multiselect("Notation Status", status_opts, default=[])
+        with f6:
+            dir_opts = sorted(tracker_df["direction_display"].unique())
+            sel_dirs = st.multiselect("Wave Direction", dir_opts, default=[])
+
+    filtered_df = tracker_df.copy()
+    if sel_comps:
+        filtered_df = filtered_df[filtered_df["competition_name"].isin(sel_comps)]
+    if sel_rounds:
+        filtered_df = filtered_df[filtered_df["round_name"].isin(sel_rounds)]
+    if sel_heats:
+        filtered_df = filtered_df[filtered_df["heat_display"].isin(sel_heats)]
+    if sel_surfers:
+        filtered_df = filtered_df[filtered_df["surfer_name"].isin(sel_surfers)]
+    if sel_status:
+        filtered_df = filtered_df[filtered_df["notated_status"].isin(sel_status)]
+    if sel_dirs:
+        filtered_df = filtered_df[filtered_df["direction_display"].isin(sel_dirs)]
+
+    # Top KPI Summary Metrics
+    total_waves_cnt = len(filtered_df)
+    notated_waves_cnt = int(filtered_df["is_notated"].sum())
+    pct_notated = (
+        (notated_waves_cnt / total_waves_cnt * 100.0) if total_waves_cnt > 0 else 0.0
+    )
+    total_man_cnt = int(filtered_df["total_manoeuvres"].sum())
+    avg_man_per_notated = (
+        filtered_df.loc[filtered_df["is_notated"], "total_manoeuvres"].mean()
+        if notated_waves_cnt > 0
+        else 0.0
+    )
+    total_airs = int(filtered_df["air_count"].sum())
+    total_barrels = int(filtered_df["barrel_count"].sum())
+
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("Total Waves (Filtered)", f"{total_waves_cnt:,}")
+    k2.metric("Notated Waves", f"{notated_waves_cnt:,} ({pct_notated:.1f}%)")
+    k3.metric("Unnotated Waves", f"{total_waves_cnt - notated_waves_cnt:,}")
+    k4.metric("Total Manoeuvres", f"{total_man_cnt:,}")
+    k5.metric("Avg Manoeuvres / Notated Wave", f"{avg_man_per_notated:.2f}")
+    k6.metric("✈️ Airs / 🌊 Barrels", f"{total_airs} / {total_barrels}")
+
+    st.divider()
+
+    sub_tab_waves, sub_tab_comp_summary = st.tabs(
+        ["🌊 Wave-Level Manoeuvre Counts", "🏆 Competition & Round Coverage Summary"]
+    )
+
+    with sub_tab_waves:
+        display_cols = [
+            "competition_name",
+            "round_name",
+            "heat_number",
+            "surfer_name",
+            "wave_id",
+            "wave_number",
+            "wave_score",
+            "is_counted",
+            "direction_display",
+            "notated_status",
+            "total_manoeuvres",
+            "turn_count",
+            "air_count",
+            "barrel_count",
+            "completed_manoeuvres",
+            "incomplete_manoeuvres",
+            "manoeuvre_sequence",
+        ]
+        wave_table_disp = filtered_df[display_cols].rename(
+            columns={
+                "competition_name": "Competition",
+                "round_name": "Round",
+                "heat_number": "Heat #",
+                "surfer_name": "Surfer",
+                "wave_id": "Wave ID",
+                "wave_number": "Wave #",
+                "wave_score": "Score",
+                "is_counted": "Counted",
+                "direction_display": "Direction",
+                "notated_status": "Status",
+                "total_manoeuvres": "Total Manoeuvres",
+                "turn_count": "Turns",
+                "air_count": "✈️ Airs",
+                "barrel_count": "🌊 Barrels",
+                "completed_manoeuvres": "Complete",
+                "incomplete_manoeuvres": "Incomplete",
+                "manoeuvre_sequence": "Manoeuvre Sequence",
+            }
+        )
+        st.dataframe(wave_table_disp, use_container_width=True, hide_index=True)
+
+        csv_bytes = wave_table_disp.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "📥 Download Filtered Wave Manoeuvre Counts (CSV)",
+            data=csv_bytes,
+            file_name="wave_manoeuvre_counts.csv",
+            mime="text/csv",
+        )
+
+    with sub_tab_comp_summary:
+        if not filtered_df.empty:
+            rollup_df = (
+                filtered_df.groupby(
+                    ["competition_name", "round_name"], as_index=False
+                )
+                .agg(
+                    total_heats=("heat_id", "nunique"),
+                    total_surfers=("surfer_id", "nunique"),
+                    total_waves=("wave_id", "count"),
+                    notated_waves=("is_notated", "sum"),
+                    total_manoeuvres=("total_manoeuvres", "sum"),
+                    total_airs=("air_count", "sum"),
+                    total_barrels=("barrel_count", "sum"),
+                )
+            )
+            rollup_df["unnotated_waves"] = (
+                rollup_df["total_waves"] - rollup_df["notated_waves"]
+            )
+            rollup_df["coverage_pct"] = (
+                (rollup_df["notated_waves"] / rollup_df["total_waves"] * 100.0)
+                .round(1)
+                .astype(str)
+                + "%"
+            )
+            rollup_df = rollup_df.rename(
+                columns={
+                    "competition_name": "Competition",
+                    "round_name": "Round",
+                    "total_heats": "Heats",
+                    "total_surfers": "Surfers",
+                    "total_waves": "Total Waves",
+                    "notated_waves": "Notated Waves",
+                    "unnotated_waves": "Unnotated Waves",
+                    "coverage_pct": "Coverage %",
+                    "total_manoeuvres": "Total Manoeuvres",
+                    "total_airs": "✈️ Airs",
+                    "total_barrels": "🌊 Barrels",
+                }
+            )
+            st.dataframe(rollup_df, use_container_width=True, hide_index=True)
+
+# -------------------------------------------------------------
+# MODE 3: AUDIT LOG & ANALYTICS VIEW
 # -------------------------------------------------------------
 elif view_mode == "📊 Audit Log & Export":
     st.subheader("Active Manoeuvres vs. Full Save History")
