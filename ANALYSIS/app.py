@@ -8,48 +8,78 @@ import psycopg2
 import streamlit as st
 import streamlit.components.v1 as components
 
+# Page Configuration (Must be first Streamlit call)
+st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
+
 
 # -------------------------------------------------------------
-# PASSWORD PROTECTION GATE
+# PASSWORD & USER AUTHENTICATION GATE
 # -------------------------------------------------------------
-def check_password():
-    """Returns `True` if the user entered the correct password."""
+PRESET_USERS = [
+    "James Forsyth",
+    "Shelley Diewald",
+    "Brendon Ferrier",
+    "Other...",
+]
 
-    def password_entered():
-        if st.session_state["password"] == st.secrets["app_password"]:
-            st.session_state["password_correct"] = True
-            del st.session_state["password"]
-        else:
-            st.session_state["password_correct"] = False
 
-    if "password_correct" not in st.session_state:
-        st.subheader("🔒 Restricted Access")
-        st.text_input(
-            "Please enter the app password:",
-            type="password",
-            on_change=password_entered,
-            key="password",
-        )
-        return False
-    elif not st.session_state["password_correct"]:
-        st.subheader("🔒 Restricted Access")
-        st.text_input(
-            "Please enter the app password:",
-            type="password",
-            on_change=password_entered,
-            key="password",
-        )
-        st.error("😕 Password incorrect. Please try again.")
-        return False
-    else:
+def check_password_and_user():
+    """Returns `True` once the user enters the correct password and selects/enters their name."""
+    if (
+        st.session_state.get("password_correct")
+        and st.session_state.get("active_user")
+    ):
         return True
 
+    st.subheader("🔒 Restricted Access — Surfing Notational Analysis")
 
-if not check_password():
+    selected_option = st.selectbox(
+        "Select Analyst / Tagger:",
+        options=PRESET_USERS,
+        key="login_user_select",
+    )
+
+    custom_name = ""
+    if selected_option == "Other...":
+        custom_name = st.text_input(
+            "Enter your full name:",
+            placeholder="e.g., First Last",
+            key="login_custom_user",
+        )
+
+    pwd_input = st.text_input(
+        "Please enter the app password:",
+        type="password",
+        key="login_password_input",
+    )
+
+    if st.button("🔓 Sign In", type="primary"):
+        final_user = (
+            custom_name.strip()
+            if selected_option == "Other..."
+            else selected_option
+        )
+        if not final_user:
+            st.error("⚠️ Please enter your name before signing in.")
+            return False
+
+        if pwd_input == st.secrets["app_password"]:
+            st.session_state["password_correct"] = True
+            st.session_state["active_user"] = final_user
+            st.session_state.pop("login_password_input", None)
+            st.rerun()
+        else:
+            st.session_state["password_correct"] = False
+            st.error("😕 Password incorrect. Please try again.")
+            return False
+
+    return False
+
+
+if not check_password_and_user():
     st.stop()
 
-# Page Configuration
-st.set_page_config(page_title="Surfing Notational Analysis", layout="wide")
+ACTIVE_USER = st.session_state["active_user"]
 
 
 # -------------------------------------------------------------
@@ -110,6 +140,128 @@ def execute_commit(query, params=None, fetch_one=False):
 
 
 # -------------------------------------------------------------
+# RELIABILITY MODE SQL CTE BUILDERS
+# -------------------------------------------------------------
+def get_active_manoeuvres_cte(reliability_mode: bool):
+    """
+    Returns (cte_sql, params_tuple) for active manoeuvres.
+    - Standard Mode: pulls the most recent version of each tag_id across all users.
+    - Reliability Mode: pulls ONLY rows tagged by ACTIVE_USER, taking their most recent version.
+    """
+    if reliability_mode:
+        cte = """
+        active_manoeuvres AS (
+            SELECT
+                manoeuvre_id, wave_id, tag_id, tagged_at_sec, manoeuvre_type_id,
+                manoeuvre_name, manoeuvre_category, completion, location,
+                aerial_grab, aerial_landing, barrel_exit, tagged_by, saved_at
+            FROM (
+                SELECT DISTINCT ON (m.tag_id)
+                    m.manoeuvre_id,
+                    m.wave_id,
+                    m.tag_id,
+                    m.tagged_at_sec,
+                    m.manoeuvre_type_id,
+                    mt.name AS manoeuvre_name,
+                    mt.category AS manoeuvre_category,
+                    m.completion,
+                    m.location,
+                    m.aerial_grab,
+                    m.aerial_landing,
+                    m.barrel_exit,
+                    m.tagged_by,
+                    m.saved_at,
+                    m.is_deleted
+                FROM public.manoeuvre_table m
+                LEFT JOIN public.manoeuvre_type_table mt ON m.manoeuvre_type_id = mt.manoeuvre_type_id
+                WHERE m.tagged_by = %s
+                ORDER BY m.tag_id, m.saved_at DESC, m.manoeuvre_id DESC
+            ) sub
+            WHERE is_deleted = FALSE
+        )
+        """
+        return cte, (ACTIVE_USER,)
+    else:
+        cte = """
+        active_manoeuvres AS (
+            SELECT
+                manoeuvre_id, wave_id, tag_id, tagged_at_sec, manoeuvre_type_id,
+                manoeuvre_name, manoeuvre_category, completion, location,
+                aerial_grab, aerial_landing, barrel_exit, tagged_by, saved_at
+            FROM public.vw_active_wave_manoeuvres
+        )
+        """
+        return cte, ()
+
+
+def get_effective_wave_cte(reliability_mode: bool):
+    """
+    Returns (cte_sql, params_tuple) for effective wave metadata.
+    - Standard Mode: uses the latest edit across all users (from wave_table).
+    - Reliability Mode: uses ONLY edits made by ACTIVE_USER in wave_edit_log_table;
+      if ACTIVE_USER has not edited a wave yet, falls back to the initial system baseline
+      so another analyst's edits do not leak into Reliability Mode.
+    """
+    if reliability_mode:
+        cte = """
+        effective_wave_table AS (
+            SELECT
+                w.wave_id,
+                w.heat_surfer_id,
+                w.wave_number,
+                w.score,
+                w.is_counted,
+                w.hf_wave_id,
+                CASE WHEN user_edit.wave_id IS NOT NULL THEN user_edit.priority_status ELSE init_edit.priority_status END AS priority_status,
+                CASE WHEN user_edit.wave_id IS NOT NULL THEN user_edit.front_back_side ELSE init_edit.front_back_side END AS front_back_side,
+                COALESCE(user_edit.video_url, init_edit.video_url, w.video_url) AS video_url,
+                COALESCE(user_edit.wave_timestamp_sec, init_edit.wave_timestamp_sec, w.wave_timestamp_sec) AS wave_timestamp_sec,
+                user_edit.updated_by AS updated_by,
+                user_edit.updated_at AS updated_at
+            FROM public.wave_table w
+            LEFT JOIN LATERAL (
+                SELECT wel.wave_id, wel.front_back_side, wel.priority_status, wel.video_url, wel.wave_timestamp_sec,
+                       wel.updated_by, wel.updated_at
+                FROM public.wave_edit_log_table wel
+                WHERE wel.wave_id = w.wave_id
+                  AND wel.updated_by = %s
+                ORDER BY wel.updated_at DESC, wel.wave_edit_id DESC
+                LIMIT 1
+            ) user_edit ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT wel0.front_back_side, wel0.priority_status, wel0.video_url, wel0.wave_timestamp_sec
+                FROM public.wave_edit_log_table wel0
+                WHERE wel0.wave_id = w.wave_id
+                  AND wel0.updated_by = 'System Initial'
+                ORDER BY wel0.wave_edit_id ASC
+                LIMIT 1
+            ) init_edit ON TRUE
+        )
+        """
+        return cte, (ACTIVE_USER,)
+    else:
+        cte = """
+        effective_wave_table AS (
+            SELECT
+                w.wave_id,
+                w.heat_surfer_id,
+                w.wave_number,
+                w.score,
+                w.is_counted,
+                w.hf_wave_id,
+                w.priority_status,
+                w.front_back_side,
+                w.video_url,
+                w.wave_timestamp_sec,
+                w.updated_by,
+                w.updated_at
+            FROM public.wave_table w
+        )
+        """
+        return cte, ()
+
+
+# -------------------------------------------------------------
 # TIME, BOOLEAN & NAVIGATION HELPERS
 # -------------------------------------------------------------
 def format_mmss(total_seconds):
@@ -155,7 +307,6 @@ def trigger_wave_jump(row_dict):
 # Apply any pending wave jump BEFORE sidebar widgets are instantiated
 if "_pending_wave_jump" in st.session_state:
     jmp = st.session_state.pop("_pending_wave_jump")
-    # Sync both standard cascading dropdown keys and advanced ID keys
     st.session_state["filter_sel_comp_id"] = jmp["competition_id"]
     st.session_state["filter_sel_round_id"] = jmp["round_id"]
     st.session_state["filter_sel_heat_id"] = jmp["heat_id"]
@@ -381,7 +532,6 @@ def get_yt_tagger_component():
                 name: 'User Tags'
             };
 
-            // Filter Air and Barrel manoeuvres for unique sub-markers underneath on the timeline
             var specialTags = userTags.filter(t => t.category === 'air' || t.category === 'tube' || t.category === 'barrel');
             var specialTrace = {
                 x: specialTags.map(t => t.time),
@@ -536,10 +686,15 @@ def render_interactive_youtube_player_with_timeline(
                 if pd.notna(r.get("manoeuvre_category"))
                 else ""
             )
+            tagger_suffix = (
+                f" — by {r['tagged_by']}"
+                if pd.notna(r.get("tagged_by")) and str(r["tagged_by"]).strip()
+                else ""
+            )
             tag_data.append(
                 {
                     "time": float(r["tagged_at_sec"]),
-                    "label": f"#{i + 1}: {r['manoeuvre_name'] or 'Unassigned'} ({r['completion'] or 'Pending'})",
+                    "label": f"#{i + 1}: {r['manoeuvre_name'] or 'Unassigned'} ({r['completion'] or 'Pending'}){tagger_suffix}",
                     "color": (
                         "#2ECC71"
                         if r["completion"] == "complete"
@@ -567,13 +722,35 @@ def render_interactive_youtube_player_with_timeline(
 
 
 # -------------------------------------------------------------
-# SIDEBAR: CASCADING FILTERS & ID INSPECTION
+# SIDEBAR: USER BADGE, RELIABILITY MODE & CASCADING FILTERS
 # -------------------------------------------------------------
+st.sidebar.markdown(f"👤 **Active Analyst:** `{ACTIVE_USER}`")
+if st.sidebar.button("🚪 Switch User / Sign Out", use_container_width=True):
+    st.session_state["password_correct"] = False
+    st.session_state.pop("active_user", None)
+    st.rerun()
+
+reliability_mode = st.sidebar.checkbox(
+    "🔒 Reliability Mode (My Tags & Edits Only)",
+    value=st.session_state.get("filter_reliability_mode", False),
+    key="filter_reliability_mode",
+    help=(
+        f"When checked, only manoeuvres and wave edits saved by {ACTIVE_USER} "
+        "are loaded to pre-populate the app. When unchecked, the most recent "
+        "entries across all users are displayed."
+    ),
+)
+if reliability_mode:
+    st.sidebar.info(
+        f"🔒 **Reliability Mode Active**\nShowing only tags & wave updates by **{ACTIVE_USER}**."
+    )
+
+st.sidebar.divider()
 st.sidebar.title("🏄‍♂️ Wave Selector")
 
 if st.sidebar.button("🔄 Reset Filters", use_container_width=True):
     for key in list(st.session_state.keys()):
-        if key.startswith("filter_"):
+        if key.startswith("filter_") and key != "filter_reliability_mode":
             del st.session_state[key]
     st.rerun()
 
@@ -621,6 +798,8 @@ wave_filter_sql = ""
 if wave_filter_clauses:
     wave_filter_sql = " AND " + " AND ".join(wave_filter_clauses)
 
+eff_wave_cte, eff_wave_params = get_effective_wave_cte(reliability_mode)
+
 current_wave = None
 selected_wave_id = None
 
@@ -664,9 +843,10 @@ if advanced_id_mode:
 
     wave_check = run_query(
         f"""
+        WITH {eff_wave_cte}
         SELECT
             w.wave_id, w.wave_number, w.score, w.priority_status,
-            w.front_back_side, w.is_counted,
+            w.front_back_side, w.is_counted, w.updated_by, w.updated_at,
             COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
             COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
             c.competition_id, c.competition_name, c.event_year, c.tour,
@@ -675,7 +855,7 @@ if advanced_id_mode:
             hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
             s.first_name || ' ' || s.last_name AS surfer_name,
             ham_meta.bracket_name, ham_meta.heat_label
-        FROM public.wave_table w
+        FROM effective_wave_table w
         JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
         JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
         JOIN public.heat_table h ON hs.heat_id = h.heat_id
@@ -696,7 +876,7 @@ if advanced_id_mode:
         ) ham_meta ON TRUE
         WHERE w.wave_id = %s {wave_filter_sql};
     """,
-        (int(selected_wave_id),),
+        eff_wave_params + (int(selected_wave_id),),
     )
 
     if wave_check.empty:
@@ -709,9 +889,9 @@ if advanced_id_mode:
         current_wave = wave_check.iloc[0]
 
 else:
-    # All 5 cascading selectors use integer IDs as options + format_func for display
-    # so programmatic jumps and metadata updates never collide with label strings.
-    comp_df = run_query(f"""
+    comp_df = run_query(
+        f"""
+        WITH {eff_wave_cte}
         SELECT c.competition_id, c.competition_name, c.event_year, c.tour
         FROM public.competition_table c
         WHERE EXISTS (
@@ -719,11 +899,13 @@ else:
             FROM public.round_table r
             JOIN public.heat_table h ON h.round_id = r.round_id
             JOIN public.heat_surfer_table hs ON hs.heat_id = h.heat_id
-            JOIN public.wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
+            JOIN effective_wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
             WHERE r.competition_id = c.competition_id {wave_filter_sql}
         )
         ORDER BY c.competition_start_date DESC NULLS LAST, c.event_year DESC NULLS LAST, c.competition_id DESC;
-    """)
+    """,
+        eff_wave_params,
+    )
 
     if comp_df.empty:
         st.sidebar.warning("No competitions match the selected filters.")
@@ -755,6 +937,7 @@ else:
 
         round_df = run_query(
             f"""
+            WITH {eff_wave_cte}
             SELECT r.round_id, r.round_name, r.round_division
             FROM public.round_table r
             WHERE r.competition_id = %s
@@ -762,12 +945,12 @@ else:
                   SELECT 1
                   FROM public.heat_table h
                   JOIN public.heat_surfer_table hs ON hs.heat_id = h.heat_id
-                  JOIN public.wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
+                  JOIN effective_wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
                   WHERE h.round_id = r.round_id {wave_filter_sql}
               )
             ORDER BY r.round_order, r.round_id;
         """,
-            (int(sel_comp_id),),
+            eff_wave_params + (int(sel_comp_id),),
         )
 
         if round_df.empty:
@@ -807,6 +990,7 @@ else:
 
             heat_df = run_query(
                 f"""
+                WITH {eff_wave_cte}
                 SELECT
                     h.heat_id,
                     h.heat_number,
@@ -823,12 +1007,12 @@ else:
                   AND EXISTS (
                       SELECT 1
                       FROM public.heat_surfer_table hs
-                      JOIN public.wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
+                      JOIN effective_wave_table w ON w.heat_surfer_id = hs.heat_surfer_id
                       WHERE hs.heat_id = h.heat_id {wave_filter_sql}
                   )
                 ORDER BY h.heat_number;
             """,
-                (int(sel_round_id),),
+                eff_wave_params + (int(sel_round_id),),
             )
 
             if heat_df.empty:
@@ -872,6 +1056,7 @@ else:
 
                 surfer_df = run_query(
                     f"""
+                    WITH {eff_wave_cte}
                     SELECT
                         hs.heat_surfer_id,
                         hs.surfer_id,
@@ -882,12 +1067,12 @@ else:
                     WHERE hs.heat_id = %s
                       AND EXISTS (
                           SELECT 1
-                          FROM public.wave_table w
+                          FROM effective_wave_table w
                           WHERE w.heat_surfer_id = hs.heat_surfer_id {wave_filter_sql}
                       )
                     ORDER BY hs.place_in_heat NULLS LAST, surfer_name;
                 """,
-                    (int(sel_heat_id),),
+                    eff_wave_params + (int(sel_heat_id),),
                 )
 
                 if surfer_df.empty:
@@ -935,9 +1120,10 @@ else:
 
                     wave_df = run_query(
                         f"""
+                        WITH {eff_wave_cte}
                         SELECT
                             w.wave_id, w.wave_number, w.score, w.priority_status,
-                            w.front_back_side, w.is_counted,
+                            w.front_back_side, w.is_counted, w.updated_by, w.updated_at,
                             COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
                             COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
                             c.competition_id, c.competition_name, c.event_year, c.tour,
@@ -946,7 +1132,7 @@ else:
                             hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
                             s.first_name || ' ' || s.last_name AS surfer_name,
                             ham_meta.bracket_name, ham_meta.heat_label
-                        FROM public.wave_table w
+                        FROM effective_wave_table w
                         JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
                         JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
                         JOIN public.heat_table h ON hs.heat_id = h.heat_id
@@ -968,7 +1154,7 @@ else:
                         WHERE w.heat_surfer_id = %s {wave_filter_sql}
                         ORDER BY w.wave_number;
                     """,
-                        (int(sel_heat_surfer_id),),
+                        eff_wave_params + (int(sel_heat_surfer_id),),
                     )
 
                     if wave_df.empty:
@@ -1041,22 +1227,25 @@ if view_mode == "🎯 Notational Tagger":
         )
         st.stop()
 
-    # Re-fetch fresh wave details directly by wave_id to guarantee top display is 100% in sync
+    # Re-fetch fresh wave details respecting Reliability Mode
     fresh_wave_df = run_query(
-        """
+        f"""
+        WITH {eff_wave_cte}
         SELECT w.wave_id, w.wave_number, w.score, w.priority_status,
                w.front_back_side, w.is_counted, w.video_url AS raw_video_url,
-               w.wave_timestamp_sec AS raw_wave_ts
-        FROM public.wave_table w
+               w.wave_timestamp_sec AS raw_wave_ts, w.updated_by, w.updated_at
+        FROM effective_wave_table w
         WHERE w.wave_id = %s;
         """,
-        (int(selected_wave_id),),
+        eff_wave_params + (int(selected_wave_id),),
     )
     if not fresh_wave_df.empty:
         fw = fresh_wave_df.iloc[0]
         current_wave["priority_status"] = fw["priority_status"]
         current_wave["front_back_side"] = fw["front_back_side"]
         current_wave["is_counted"] = fw["is_counted"]
+        current_wave["updated_by"] = fw["updated_by"]
+        current_wave["updated_at"] = fw["updated_at"]
         if pd.notna(fw["raw_video_url"]) and str(fw["raw_video_url"]).strip():
             current_wave["video_url"] = fw["raw_video_url"]
         if pd.notna(fw["raw_wave_ts"]):
@@ -1098,18 +1287,22 @@ if view_mode == "🎯 Notational Tagger":
         else ""
     )
 
+    mode_badge = (
+        f"🔒 **Reliability Mode ({ACTIVE_USER} Only)**"
+        if reliability_mode
+        else f"🌐 **Standard Mode (Latest Global Data — Logged in as {ACTIVE_USER})**"
+    )
+
     top_c1, top_c2 = st.columns([4.2, 1.0])
     with top_c1:
         st.markdown(
             f"### 🏄 **{current_wave.get('competition_name', 'Competition')}**  \n"
             f"**Bracket:** `{bracket_disp}` &nbsp;|&nbsp; "
             f"**Heat Label:** `{heat_lbl_disp}` *(Round: {current_wave.get('round_name')}, Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
-            f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}`"
+            f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}` &nbsp;|&nbsp; {mode_badge}"
         )
     with top_c2:
-        if st.button(
-            "📈 Back to Wave Tracker", use_container_width=True
-        ):
+        if st.button("📈 Back to Wave Tracker", use_container_width=True):
             st.session_state["filter_view_mode"] = (
                 "📈 Notation Coverage & Wave Tracker"
             )
@@ -1148,19 +1341,33 @@ if view_mode == "🎯 Notational Tagger":
     m6.metric("Wave Timestamp", format_mmss(wave_ts))
     m7.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
 
+    if pd.notna(current_wave.get("updated_by")) and str(
+        current_wave.get("updated_by")
+    ).strip():
+        upd_ts_str = (
+            current_wave["updated_at"].strftime("%Y-%m-%d %H:%M:%S")
+            if pd.notna(current_wave.get("updated_at"))
+            else "N/A"
+        )
+        st.caption(
+            f"📝 **Wave Metadata Last Updated By:** `{current_wave['updated_by']}` at `{upd_ts_str}`"
+        )
+
     st.divider()
 
+    man_cte, man_params = get_active_manoeuvres_cte(reliability_mode)
     tags_df = run_query(
-        """
+        f"""
+        WITH {man_cte}
         SELECT 
             manoeuvre_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
             manoeuvre_name, manoeuvre_category, completion, location, 
-            aerial_grab, aerial_landing, barrel_exit, saved_at
-        FROM vw_active_wave_manoeuvres
+            aerial_grab, aerial_landing, barrel_exit, tagged_by, saved_at
+        FROM active_manoeuvres
         WHERE wave_id = %s
         ORDER BY tagged_at_sec ASC;
     """,
-        (int(selected_wave_id),),
+        man_params + (int(selected_wave_id),),
     )
 
     wsl_markers_df = run_query(
@@ -1227,7 +1434,7 @@ if view_mode == "🎯 Notational Tagger":
     with col_vid:
         st.subheader("📺 Interactive Video Player & Timeline")
         st.caption(
-            "💡 Click **➕ Tag Manoeuvre Here** directly under the video to automatically log the live video timestamp in one click."
+            f"💡 Click **➕ Tag Manoeuvre Here** directly under the video to log the live timestamp as **{ACTIVE_USER}**."
         )
 
         player_event = render_interactive_youtube_player_with_timeline(
@@ -1253,16 +1460,16 @@ if view_mode == "🎯 Notational Tagger":
                 st.session_state["scrub_time"] = clicked_ts
                 new_tag_id = execute_commit(
                     """
-                    INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
-                    VALUES (%s, %s, NOW(), FALSE)
+                    INSERT INTO public.manoeuvre_table (wave_id, tagged_at_sec, tagged_by, saved_at, is_deleted)
+                    VALUES (%s, %s, %s, NOW(), FALSE)
                     RETURNING tag_id;
                 """,
-                    (int(selected_wave_id), clicked_ts),
+                    (int(selected_wave_id), clicked_ts, ACTIVE_USER),
                     fetch_one=True,
                 )
                 st.session_state["selected_tag_id"] = str(new_tag_id)
                 st.toast(
-                    f"✅ Tagged new manoeuvre at {format_mmss(clicked_ts)} ({clicked_ts:.1f}s)!"
+                    f"✅ Tagged new manoeuvre at {format_mmss(clicked_ts)} ({clicked_ts:.1f}s) by {ACTIVE_USER}!"
                 )
                 st.rerun()
 
@@ -1287,19 +1494,20 @@ if view_mode == "🎯 Notational Tagger":
                 ):
                     new_tag_id = execute_commit(
                         """
-                        INSERT INTO manoeuvre_table (wave_id, tagged_at_sec, saved_at, is_deleted)
-                        VALUES (%s, %s, NOW(), FALSE)
+                        INSERT INTO public.manoeuvre_table (wave_id, tagged_at_sec, tagged_by, saved_at, is_deleted)
+                        VALUES (%s, %s, %s, NOW(), FALSE)
                         RETURNING tag_id;
                     """,
                         (
                             int(selected_wave_id),
                             float(st.session_state["scrub_time"]),
+                            ACTIVE_USER,
                         ),
                         fetch_one=True,
                     )
                     st.session_state["selected_tag_id"] = str(new_tag_id)
                     st.success(
-                        f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])}!"
+                        f"Tagged new manoeuvre at {format_mmss(st.session_state['scrub_time'])} by {ACTIVE_USER}!"
                     )
                     st.rerun()
 
@@ -1358,25 +1566,49 @@ if view_mode == "🎯 Notational Tagger":
                         if new_prio_sel == "Yes (True)"
                         else (False if new_prio_sel == "No (False)" else None)
                     )
+                    clean_fb = new_fb.strip() if new_fb else None
+
+                    # 1. Update wave_table with latest values + user & timestamp
                     execute_commit(
                         """
                         UPDATE public.wave_table
                         SET front_back_side = %s,
                             priority_status = %s,
                             video_url = %s,
-                            wave_timestamp_sec = %s
+                            wave_timestamp_sec = %s,
+                            updated_by = %s,
+                            updated_at = NOW()
                         WHERE wave_id = %s;
                         """,
                         (
-                            new_fb.strip() if new_fb else None,
+                            clean_fb,
                             db_prio,
                             new_url,
                             new_ts,
+                            ACTIVE_USER,
                             int(selected_wave_id),
                         ),
                     )
+                    # 2. Append to wave_edit_log_table for full audit trail & Reliability Mode isolation
+                    execute_commit(
+                        """
+                        INSERT INTO public.wave_edit_log_table (
+                            wave_id, front_back_side, priority_status,
+                            video_url, wave_timestamp_sec, updated_by, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, NOW());
+                        """,
+                        (
+                            int(selected_wave_id),
+                            clean_fb,
+                            db_prio,
+                            new_url,
+                            new_ts,
+                            ACTIVE_USER,
+                        ),
+                    )
                     st.session_state["scrub_time"] = float(new_ts)
-                    st.toast("✅ Wave details updated!")
+                    st.toast(f"✅ Wave details updated by {ACTIVE_USER}!")
                     st.rerun()
 
         # Ordered Wave Marker & Manoeuvre Sequence Table
@@ -1403,6 +1635,7 @@ if view_mode == "🎯 Notational Tagger":
                         "Specifics (Air / Barrel)": f"Bracket: {mr['bracket_name']}"
                         if pd.notna(mr.get("bracket_name"))
                         else "—",
+                        "Tagged By": "WSL Official",
                     }
                 )
         else:
@@ -1420,6 +1653,7 @@ if view_mode == "🎯 Notational Tagger":
                     else "—",
                     "Location": heat_lbl_disp,
                     "Specifics (Air / Barrel)": f"Bracket: {bracket_disp}",
+                    "Tagged By": current_wave.get("updated_by") or "System",
                 }
             )
 
@@ -1469,6 +1703,9 @@ if view_mode == "🎯 Notational Tagger":
                         "Specifics (Air / Barrel)": " | ".join(spec_parts)
                         if spec_parts
                         else "—",
+                        "Tagged By": tr["tagged_by"]
+                        if pd.notna(tr.get("tagged_by"))
+                        else "—",
                     }
                 )
 
@@ -1486,13 +1723,18 @@ if view_mode == "🎯 Notational Tagger":
         st.subheader("🏷️ Tagged Manoeuvres on This Wave")
 
         if tags_df.empty:
-            st.info(
-                "No manoeuvres tagged yet. Click '➕ Tag Manoeuvre Here' directly under the video player!"
-            )
+            if reliability_mode:
+                st.info(
+                    f"No manoeuvres tagged by **{ACTIVE_USER}** on this wave yet. Click '➕ Tag Manoeuvre Here' under the video player!"
+                )
+            else:
+                st.info(
+                    "No manoeuvres tagged yet. Click '➕ Tag Manoeuvre Here' directly under the video player!"
+                )
         else:
             tags_df["display_label"] = [
                 f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
-                f"{row['manoeuvre_name'] or '⚠️ Unassigned'} [{row['completion'] or 'Pending'}]"
+                f"{row['manoeuvre_name'] or '⚠️ Unassigned'} [{row['completion'] or 'Pending'}] — {row.get('tagged_by') or 'Unknown'}"
                 for i, (_, row) in enumerate(tags_df.iterrows())
             ]
 
@@ -1528,12 +1770,17 @@ if view_mode == "🎯 Notational Tagger":
                 )
                 st.rerun()
 
+            saved_at_str = (
+                active_row["saved_at"].strftime("%Y-%m-%d %H:%M:%S")
+                if pd.notna(active_row.get("saved_at"))
+                else "N/A"
+            )
             st.caption(
-                f"**Tag UUID:** `{active_tag_id}`  |  **Saved At:** `{active_row['saved_at'].strftime('%H:%M:%S')}`"
+                f"**Tag UUID:** `{active_tag_id}`  |  **Last Saved By:** `{active_row.get('tagged_by') or 'Unknown'}` at `{saved_at_str}`"
             )
 
             m_types_df = run_query(
-                "SELECT manoeuvre_type_id, name, category FROM manoeuvre_type_table ORDER BY category, name;"
+                "SELECT manoeuvre_type_id, name, category FROM public.manoeuvre_type_table ORDER BY category, name;"
             )
             m_types_df["label"] = (
                 m_types_df["name"] + " (" + m_types_df["category"] + ")"
@@ -1635,7 +1882,7 @@ if view_mode == "🎯 Notational Tagger":
                     "lien",
                     "mute",
                     "stale",
-                    "double-grab"
+                    "double-grab",
                 ]
                 land_opts = ["", "lip", "whitewash", "mid-face", "flats"]
                 barrel_opts = ["", "clean", "chandelier", "through the lip"]
@@ -1691,19 +1938,19 @@ if view_mode == "🎯 Notational Tagger":
                             )
                             st.stop()
                         selected_m_type_id = execute_commit(
-                            "INSERT INTO manoeuvre_type_table (name, category) VALUES (%s, %s) RETURNING manoeuvre_type_id;",
+                            "INSERT INTO public.manoeuvre_type_table (name, category) VALUES (%s, %s) RETURNING manoeuvre_type_id;",
                             (new_type_name.strip(), new_type_category),
                             fetch_one=True,
                         )
 
                     execute_commit(
                         """
-                        INSERT INTO manoeuvre_table (
+                        INSERT INTO public.manoeuvre_table (
                             wave_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
                             completion, location, aerial_grab, aerial_landing, barrel_exit, 
-                            saved_at, is_deleted
+                            tagged_by, saved_at, is_deleted
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), FALSE);
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), FALSE);
                     """,
                         (
                             int(selected_wave_id),
@@ -1715,22 +1962,23 @@ if view_mode == "🎯 Notational Tagger":
                             aerial_grab or None,
                             aerial_landing or None,
                             barrel_exit or None,
+                            ACTIVE_USER,
                         ),
                     )
                     st.success(
-                        "Saved new timestamped row to manoeuvre_table!"
+                        f"Saved new timestamped row to manoeuvre_table as {ACTIVE_USER}!"
                     )
                     st.rerun()
 
                 if delete_clicked:
                     execute_commit(
                         """
-                        INSERT INTO manoeuvre_table (
+                        INSERT INTO public.manoeuvre_table (
                             wave_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
                             completion, location, aerial_grab, aerial_landing, barrel_exit, 
-                            saved_at, is_deleted
+                            tagged_by, saved_at, is_deleted
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE);
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE);
                     """,
                         (
                             int(selected_wave_id),
@@ -1744,6 +1992,7 @@ if view_mode == "🎯 Notational Tagger":
                             active_row["aerial_grab"],
                             active_row["aerial_landing"],
                             active_row["barrel_exit"],
+                            ACTIVE_USER,
                         ),
                     )
                     st.warning("Tag removed from active wave timeline.")
@@ -1754,12 +2003,20 @@ if view_mode == "🎯 Notational Tagger":
 # -------------------------------------------------------------
 elif view_mode == "📈 Notation Coverage & Wave Tracker":
     st.subheader("📈 Competition, Round, Heat & Wave Notation Tracker")
-    st.caption(
-        "Filter across competitions, rounds, heats, surfers, and wave attributes to track notation progress, or click any row in the table to jump straight into the **Notational Tagger**."
-    )
+    if reliability_mode:
+        st.caption(
+            f"🔒 **Reliability Mode Active:** Showing wave notation coverage and edits made specifically by **{ACTIVE_USER}**."
+        )
+    else:
+        st.caption(
+            "Filter across competitions, rounds, heats, surfers, and wave attributes to track notation progress, or click any row in the table to jump straight into the **Notational Tagger**."
+        )
 
+    man_cte, man_params = get_active_manoeuvres_cte(reliability_mode)
     tracker_df = run_query(
         f"""
+        WITH {eff_wave_cte},
+        {man_cte}
         SELECT
             c.competition_id,
             c.competition_name,
@@ -1780,6 +2037,8 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             w.is_counted,
             w.front_back_side,
             w.priority_status,
+            w.updated_by AS wave_updated_by,
+            w.updated_at AS wave_updated_at,
             COUNT(v.tag_id) AS total_manoeuvres,
             COUNT(v.tag_id) FILTER (WHERE LOWER(v.manoeuvre_category) = 'air') AS air_count,
             COUNT(v.tag_id) FILTER (WHERE LOWER(v.manoeuvre_category) IN ('tube', 'barrel')) AS barrel_count,
@@ -1787,24 +2046,26 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             COUNT(v.tag_id) FILTER (WHERE v.completion = 'complete') AS completed_manoeuvres,
             COUNT(v.tag_id) FILTER (WHERE v.completion = 'incomplete') AS incomplete_manoeuvres,
             STRING_AGG(COALESCE(v.manoeuvre_name, 'Unassigned'), ' → ' ORDER BY v.tagged_at_sec) AS manoeuvre_sequence
-        FROM public.wave_table w
+        FROM effective_wave_table w
         JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
         JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
         JOIN public.heat_table h ON hs.heat_id = h.heat_id
         JOIN public.round_table r ON h.round_id = r.round_id
         JOIN public.competition_table c ON r.competition_id = c.competition_id
-        LEFT JOIN public.vw_active_wave_manoeuvres v ON v.wave_id = w.wave_id
+        LEFT JOIN active_manoeuvres v ON v.wave_id = w.wave_id
         WHERE 1=1 {wave_filter_sql}
         GROUP BY
             c.competition_id, c.competition_name, c.event_year, c.tour,
             r.round_id, r.round_name, r.round_order,
             h.heat_id, h.heat_number, hs.heat_surfer_id,
             s.surfer_id, s.first_name, s.last_name, hs.jersey_colour,
-            w.wave_id, w.wave_number, w.score, w.is_counted, w.front_back_side, w.priority_status
+            w.wave_id, w.wave_number, w.score, w.is_counted, w.front_back_side,
+            w.priority_status, w.updated_by, w.updated_at
         ORDER BY
             c.event_year DESC NULLS LAST, c.competition_id DESC,
             r.round_order ASC NULLS LAST, h.heat_number ASC, surfer_name ASC, w.wave_number ASC;
-        """
+        """,
+        eff_wave_params + man_params,
     )
 
     if tracker_df.empty:
@@ -1931,10 +2192,8 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
         if filtered_df.empty:
             st.info("No waves match the current multi-select filters.")
         else:
-            # Action Bar for Quick-Jumping to Notational Tagger
             unnotated_subset = filtered_df[~filtered_df["is_notated"]]
 
-            # Check if a row is currently selected in the interactive dataframe
             selection_state = st.session_state.get("wave_tracker_table", {})
             selected_rows = (
                 selection_state.get("selection", {}).get("rows", [])
@@ -1993,6 +2252,8 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
                 "completed_manoeuvres",
                 "incomplete_manoeuvres",
                 "manoeuvre_sequence",
+                "wave_updated_by",
+                "wave_updated_at",
             ]
             wave_table_disp = filtered_df[display_cols].rename(
                 columns={
@@ -2013,6 +2274,8 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
                     "completed_manoeuvres": "Complete",
                     "incomplete_manoeuvres": "Incomplete",
                     "manoeuvre_sequence": "Manoeuvre Sequence",
+                    "wave_updated_by": "Wave Updated By",
+                    "wave_updated_at": "Wave Updated At",
                 }
             )
 
@@ -2079,32 +2342,75 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
 # MODE 3: AUDIT LOG & ANALYTICS VIEW
 # -------------------------------------------------------------
 elif view_mode == "📊 Audit Log & Export":
-    st.subheader("Active Manoeuvres vs. Full Save History")
-    tab1, tab2 = st.tabs(["✅ Active Manoeuvres", "📜 Full Audit Log"])
+    st.subheader("Active Manoeuvres, Wave Metadata Edits & Full Save History")
+    tab1, tab2, tab3 = st.tabs(
+        [
+            "✅ Active Manoeuvres",
+            "📜 Manoeuvre Save History",
+            "🌊 Wave Metadata Audit Log",
+        ]
+    )
+
+    man_cte, man_params = get_active_manoeuvres_cte(reliability_mode)
+
     with tab1:
-        active_all_df = run_query("""
+        active_all_df = run_query(
+            f"""
+            WITH {eff_wave_cte},
+            {man_cte}
             SELECT c.competition_name, r.round_name, h.heat_number,
                    s.first_name || ' ' || s.last_name AS surfer,
                    w.wave_id, w.wave_number, w.score AS wave_score,
                    w.front_back_side, w.is_counted, w.priority_status,
+                   w.updated_by AS wave_updated_by, w.updated_at AS wave_updated_at,
                    v.tag_id, v.tagged_at_sec, v.manoeuvre_name, v.manoeuvre_category,
-                   v.completion, v.location, v.aerial_grab, v.aerial_landing, v.barrel_exit, v.saved_at
-            FROM vw_active_wave_manoeuvres v
-            JOIN wave_table w ON v.wave_id = w.wave_id
-            JOIN heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
-            JOIN surfer_table s ON hs.surfer_id = s.surfer_id
-            JOIN heat_table h ON hs.heat_id = h.heat_id
-            JOIN round_table r ON h.round_id = r.round_id
-            JOIN competition_table c ON r.competition_id = c.competition_id
+                   v.completion, v.location, v.aerial_grab, v.aerial_landing,
+                   v.barrel_exit, v.tagged_by, v.saved_at
+            FROM active_manoeuvres v
+            JOIN effective_wave_table w ON v.wave_id = w.wave_id
+            JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
+            JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
+            JOIN public.heat_table h ON hs.heat_id = h.heat_id
+            JOIN public.round_table r ON h.round_id = r.round_id
+            JOIN public.competition_table c ON r.competition_id = c.competition_id
             ORDER BY v.saved_at DESC;
-        """)
+        """,
+            eff_wave_params + man_params,
+        )
         st.dataframe(active_all_df, use_container_width=True)
+
     with tab2:
-        history_df = run_query("""
+        history_df = run_query(
+            """
             SELECT m.manoeuvre_id, m.wave_id, m.tag_id, m.tagged_at_sec,
-                   mt.name AS manoeuvre_name, mt.category, m.is_deleted, m.saved_at
-            FROM manoeuvre_table m
-            LEFT JOIN manoeuvre_type_table mt ON m.manoeuvre_type_id = mt.manoeuvre_type_id
+                   mt.name AS manoeuvre_name, mt.category,
+                   m.completion, m.location, m.aerial_grab, m.aerial_landing, m.barrel_exit,
+                   m.tagged_by, m.is_deleted, m.saved_at
+            FROM public.manoeuvre_table m
+            LEFT JOIN public.manoeuvre_type_table mt ON m.manoeuvre_type_id = mt.manoeuvre_type_id
             ORDER BY m.saved_at DESC;
-        """)
+        """
+        )
         st.dataframe(history_df, use_container_width=True)
+
+    with tab3:
+        wave_audit_df = run_query(
+            """
+            SELECT wel.wave_edit_id, wel.wave_id,
+                   c.competition_name, r.round_name, h.heat_number,
+                   s.first_name || ' ' || s.last_name AS surfer,
+                   w.wave_number, w.score AS wave_score,
+                   wel.front_back_side, wel.priority_status,
+                   wel.video_url, wel.wave_timestamp_sec,
+                   wel.updated_by, wel.updated_at
+            FROM public.wave_edit_log_table wel
+            JOIN public.wave_table w ON wel.wave_id = w.wave_id
+            JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
+            JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
+            JOIN public.heat_table h ON hs.heat_id = h.heat_id
+            JOIN public.round_table r ON h.round_id = r.round_id
+            JOIN public.competition_table c ON r.competition_id = c.competition_id
+            ORDER BY wel.updated_at DESC, wel.wave_edit_id DESC;
+        """
+        )
+        st.dataframe(wave_audit_df, use_container_width=True)
