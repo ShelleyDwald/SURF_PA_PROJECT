@@ -404,7 +404,7 @@ def render_interactive_youtube_player_with_timeline(
     </body>
     </html>
     """
-    components.html(youtube_html, height=480, scrolling=False)
+    components.html(youtube_html, height=540, scrolling=False)
 
 
 # -------------------------------------------------------------
