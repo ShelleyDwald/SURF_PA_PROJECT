@@ -1580,7 +1580,7 @@ if view_mode == "🎯 Notational Tagger":
                 with nt_col2:
                     new_type_category = st.selectbox(
                         "Category",
-                        ["air", "turn", "tube", "fin-throw", "other"],
+                        ["air", "turn", "tube", "floater", "other"],
                     )
                 selected_category = new_type_category
             else:
@@ -1635,6 +1635,7 @@ if view_mode == "🎯 Notational Tagger":
                     "lien",
                     "mute",
                     "stale",
+                    "double-grab"
                 ]
                 land_opts = ["", "lip", "whitewash", "mid-face", "flats"]
                 barrel_opts = ["", "clean", "chandelier", "through the lip"]
