@@ -525,7 +525,7 @@ def extract_youtube_id(url):
 @st.cache_resource
 def get_yt_tagger_component():
     """Creates a lightweight bidirectional Streamlit component for one-click video tagging."""
-    comp_dir = os.path.join(tempfile.gettempdir(), "st_yt_surf_tagger_v2")
+    comp_dir = os.path.join(tempfile.gettempdir(), "st_yt_surf_tagger_v3")
     os.makedirs(comp_dir, exist_ok=True)
     index_path = os.path.join(comp_dir, "index.html")
 
@@ -550,7 +550,7 @@ def get_yt_tagger_component():
         }
         #tag-now-btn:hover { background-color: #ff2121; transform: translateY(-1px); }
         #time-display { font-size: 14px; font-weight: bold; margin-bottom: 6px; color: #b8dde1; }
-        #timeline-plot { width: 100%; height: 145px; margin-top: 6px; cursor: pointer; }
+        #timeline-plot { width: 100%; height: 155px; margin-top: 6px; cursor: pointer; }
     </style>
 </head>
 <body>
@@ -590,9 +590,13 @@ def get_yt_tagger_component():
         var waveStartSec = 0.0;
         var wslMarkers = [];
         var userTags = [];
+        var selectedTagId = "";
         var ytApiReady = false;
         var pendingRenderArgs = null;
         var timerInterval = null;
+        var playheadTraceIdx = null;
+        var currentClipStart = 0.0;
+        var currentClipEnd = 30.0;
 
         var tag = document.createElement('script');
         tag.src = "https://www.youtube.com/iframe_api";
@@ -615,7 +619,7 @@ def get_yt_tagger_component():
             } else {
                 initOrUpdatePlayer(args);
             }
-            setFrameHeight(610);
+            setFrameHeight(620);
         });
 
         function initOrUpdatePlayer(args) {
@@ -624,6 +628,7 @@ def get_yt_tagger_component():
             waveStartSec = parseFloat(args.wave_start_sec || 0);
             wslMarkers = JSON.parse(args.wsl_json || "[]");
             userTags = JSON.parse(args.tag_json || "[]");
+            selectedTagId = String(args.selected_tag_id || "");
 
             document.getElementById('wave-start-btn').innerText = "🎯 Wave Start (" + newTargetSec.toFixed(1) + "s)";
 
@@ -662,9 +667,9 @@ def get_yt_tagger_component():
 
         function onPlayerReady(event) {
             if (timerInterval) clearInterval(timerInterval);
-            timerInterval = setInterval(updateTimerDisplay, 200);
+            timerInterval = setInterval(updateTimerDisplay, 100);
             buildTimeline();
-            setFrameHeight(610);
+            setFrameHeight(620);
         }
 
         function onPlayerStateChange(event) {
@@ -676,6 +681,14 @@ def get_yt_tagger_component():
             }
         }
 
+        function getActivePlayTime() {
+            if (player && typeof player.getCurrentTime === "function") {
+                var t = player.getCurrentTime();
+                if (!isNaN(t) && t > 0) return t;
+            }
+            return targetSec;
+        }
+
         function buildTimeline() {
             var clipStart = Math.max(0, waveStartSec - 1.0);
             var clipEnd = waveStartSec + 30.0;
@@ -684,6 +697,12 @@ def get_yt_tagger_component():
                 var maxTag = Math.max(...userTags.map(t => t.time));
                 if (maxTag > clipEnd) clipEnd = maxTag + 3.0;
             }
+
+            var nowSec = getActivePlayTime();
+            if (nowSec > clipEnd) clipEnd = nowSec + 3.0;
+
+            currentClipStart = clipStart;
+            currentClipEnd = clipEnd;
 
             var lineTrace = {
                 x: [clipStart, clipEnd],
@@ -718,19 +737,48 @@ def get_yt_tagger_component():
                 x: userTags.map(t => t.time),
                 y: userTags.map(() => 0),
                 mode: 'markers+text',
-                marker: { size: 14, color: userTags.map(t => t.color), symbol: 'diamond' },
+                marker: {
+                    size: userTags.map(t => String(t.tag_id) === selectedTagId ? 16 : 14),
+                    color: userTags.map(t => t.color),
+                    symbol: 'diamond',
+                    line: {
+                        width: userTags.map(t => String(t.tag_id) === selectedTagId ? 2.5 : 1),
+                        color: userTags.map(t => String(t.tag_id) === selectedTagId ? '#FFD700' : '#111111')
+                    }
+                },
                 text: userTags.map((t, idx) => "#" + (idx + 1)),
                 textposition: 'top center',
                 textfont: { color: 'white', size: 11 },
+                customdata: userTags.map(t => String(t.tag_id)),
                 hovertext: userTags.map(t => t.label),
                 hoverinfo: 'text',
                 name: 'User Tags'
             };
 
+            // Circle highlight around the currently selected manoeuvre in the dropdown
+            var selectedTagList = userTags.filter(t => String(t.tag_id) === selectedTagId);
+            var selectedCircleTrace = {
+                x: selectedTagList.map(t => t.time),
+                y: selectedTagList.map(() => 0),
+                mode: 'markers+text',
+                marker: {
+                    size: 28,
+                    color: 'rgba(255, 215, 0, 0.15)',
+                    symbol: 'circle',
+                    line: { width: 3.5, color: '#FFD700' }
+                },
+                text: selectedTagList.map(() => '🎯 EDITING'),
+                textposition: 'top center',
+                textfont: { color: '#FFD700', size: 10, family: 'sans-serif' },
+                hovertext: selectedTagList.map(t => '🎯 Currently Selected in Editor: ' + t.label),
+                hoverinfo: 'text',
+                showlegend: false
+            };
+
             var specialTags = userTags.filter(t => t.category === 'air' || t.category === 'tube' || t.category === 'barrel');
             var specialTrace = {
                 x: specialTags.map(t => t.time),
-                y: specialTags.map(() => -0.55),
+                y: specialTags.map(() => -0.58),
                 mode: 'markers+text',
                 marker: {
                     size: 13,
@@ -746,21 +794,45 @@ def get_yt_tagger_component():
                 name: 'Air / Barrel'
             };
 
+            // Live Moving Video Playhead Bar
+            var playheadTrace = {
+                x: [nowSec, nowSec],
+                y: [-0.98, 0.78],
+                mode: 'lines+markers',
+                line: { color: '#FF4B4B', width: 3, dash: 'solid' },
+                marker: {
+                    size: [0, 10],
+                    color: '#FF4B4B',
+                    symbol: ['circle', 'triangle-down']
+                },
+                hoverinfo: 'text',
+                text: ['Playhead: ' + nowSec.toFixed(1) + 's', 'Playhead: ' + nowSec.toFixed(1) + 's'],
+                showlegend: false,
+                name: 'Playhead'
+            };
+
             var data = [lineTrace, waveStartTrace];
             if (wslMarkers.length > 0) data.push(wslTrace);
+            if (selectedTagList.length > 0) data.push(selectedCircleTrace);
             if (userTags.length > 0) data.push(tagTrace);
             if (specialTags.length > 0) data.push(specialTrace);
 
+            playheadTraceIdx = data.length;
+            data.push(playheadTrace);
+
             var layout = {
-                height: 140,
-                margin: { l: 20, r: 20, t: 10, b: 28 },
+                height: 150,
+                margin: { l: 20, r: 20, t: 14, b: 28 },
                 xaxis: {
-                    title: { text: '⚡ Click any marker to jump 0.5s before timestamp  |  Sub-markers: ✈️ Air / 🌊 Barrel', font: { size: 11, color: '#b8dde1' } },
+                    title: {
+                        text: '🔴 Red Bar = Live Video Playhead  |  🟡 Gold Circle = Selected Tag  |  ⚡ Click marker to seek',
+                        font: { size: 11, color: '#b8dde1' }
+                    },
                     range: [clipStart - 2, clipEnd + 2],
                     showgrid: true,
                     gridcolor: '#262730'
                 },
-                yaxis: { visible: false, range: [-1.15, 0.9] },
+                yaxis: { visible: false, range: [-1.18, 1.05] },
                 plot_bgcolor: 'rgba(0,0,0,0)',
                 paper_bgcolor: 'rgba(0,0,0,0)',
                 showlegend: false
@@ -770,22 +842,61 @@ def get_yt_tagger_component():
 
             var plotElem = document.getElementById('timeline-plot');
             plotElem.removeAllListeners && plotElem.removeAllListeners('plotly_click');
-            plotElem.on('plotly_click', function(data) {
-                if (data.points && data.points.length > 0) {
-                    var clickedTime = data.points[0].x;
+            plotElem.on('plotly_click', function(evt) {
+                if (evt.points && evt.points.length > 0) {
+                    var pt = evt.points[0];
+                    var clickedTime = pt.x;
                     var targetSeek = Math.max(0, clickedTime - 0.5);
                     if (player && player.seekTo) {
                         player.seekTo(targetSeek, true);
                         player.playVideo();
+                        updatePlayheadPosition(targetSeek);
+                    }
+                    // If the user clicked a tagged manoeuvre diamond, also select it in Streamlit
+                    if (pt.customdata && String(pt.customdata) !== selectedTagId) {
+                        setComponentValue({
+                            action: "select_tag",
+                            tag_id: String(pt.customdata),
+                            timestamp: clickedTime,
+                            nonce: Date.now()
+                        });
                     }
                 }
             });
+        }
+
+        function updatePlayheadPosition(currentTimeSec) {
+            var plotElem = document.getElementById('timeline-plot');
+            if (!plotElem || playheadTraceIdx === null) return;
+            try {
+                Plotly.restyle(
+                    'timeline-plot',
+                    {
+                        x: [[currentTimeSec, currentTimeSec]],
+                        text: [[
+                            'Playhead: ' + currentTimeSec.toFixed(1) + 's',
+                            'Playhead: ' + currentTimeSec.toFixed(1) + 's'
+                        ]]
+                    },
+                    [playheadTraceIdx]
+                );
+                // Auto-extend timeline x-axis if video plays beyond the right boundary
+                if (currentTimeSec > currentClipEnd + 1.0) {
+                    currentClipEnd = currentTimeSec + 5.0;
+                    Plotly.relayout('timeline-plot', {
+                        'xaxis.range': [currentClipStart - 2, currentClipEnd + 2]
+                    });
+                }
+            } catch (err) {
+                // Ignore transient Plotly resize errors
+            }
         }
 
         function jumpToTarget() {
             if (player && player.seekTo) {
                 player.seekTo(targetSec, true);
                 player.pauseVideo();
+                updatePlayheadPosition(targetSec);
             }
         }
 
@@ -816,6 +927,7 @@ def get_yt_tagger_component():
                 var ms = Math.floor((t % 1) * 10);
                 document.getElementById('time-display').innerText =
                     "Live Player Time: " + String(m).padStart(2, '0') + ":" + String(s).padStart(2, '0') + "." + ms + " (" + t.toFixed(1) + "s)";
+                updatePlayheadPosition(t);
             }
         }
 
@@ -851,7 +963,7 @@ yt_surf_tagger = get_yt_tagger_component()
 
 
 def render_interactive_youtube_player_with_timeline(
-    url, start_sec, tags_df, wsl_markers_df, wave_id
+    url, start_sec, tags_df, wsl_markers_df, wave_id, selected_tag_id=None
 ):
     yt_id = extract_youtube_id(url)
     if not yt_id:
@@ -888,6 +1000,7 @@ def render_interactive_youtube_player_with_timeline(
             )
             tag_data.append(
                 {
+                    "tag_id": str(r["tag_id"]),
                     "time": float(r["tagged_at_sec"]),
                     "label": f"#{i + 1}: {r['manoeuvre_name'] or 'Unassigned'} ({r['completion'] or 'Pending'}){tagger_suffix}",
                     "color": (
@@ -910,6 +1023,7 @@ def render_interactive_youtube_player_with_timeline(
         wave_start_sec=float(start_sec),
         wsl_json=json.dumps(wsl_data),
         tag_json=json.dumps(tag_data),
+        selected_tag_id=str(selected_tag_id or ""),
         key=f"yt_player_wave_{wave_id}",
         default=None,
     )
@@ -1567,6 +1681,17 @@ if view_mode == "🎯 Notational Tagger":
         man_params + (int(selected_wave_id),),
     )
 
+    # Pre-resolve the active selected_tag_id so the timeline circle highlight and right-hand dropdown stay in sync
+    if not tags_df.empty:
+        valid_tag_ids = list(tags_df["tag_id"].astype(str))
+        if (
+            "selected_tag_id" not in st.session_state
+            or st.session_state["selected_tag_id"] not in valid_tag_ids
+        ):
+            st.session_state["selected_tag_id"] = valid_tag_ids[0]
+    else:
+        st.session_state["selected_tag_id"] = None
+
     wsl_markers_df = run_query(
         """
         SELECT
@@ -1640,12 +1765,10 @@ if view_mode == "🎯 Notational Tagger":
             tags_df,
             wsl_markers_df,
             selected_wave_id,
+            selected_tag_id=st.session_state.get("selected_tag_id"),
         )
 
-        if (
-            isinstance(player_event, dict)
-            and player_event.get("action") == "tag_manoeuvre"
-        ):
+        if isinstance(player_event, dict):
             event_nonce = player_event.get("nonce")
             if (
                 event_nonce
@@ -1653,22 +1776,33 @@ if view_mode == "🎯 Notational Tagger":
                 != event_nonce
             ):
                 st.session_state["last_processed_tag_nonce"] = event_nonce
-                clicked_ts = float(player_event.get("timestamp", wave_ts))
-                st.session_state["scrub_time"] = clicked_ts
-                new_tag_id = execute_commit(
-                    """
-                    INSERT INTO public.manoeuvre_table (wave_id, tagged_at_sec, tagged_by, saved_at, is_deleted)
-                    VALUES (%s, %s, %s, NOW(), FALSE)
-                    RETURNING tag_id;
-                """,
-                    (int(selected_wave_id), clicked_ts, ACTIVE_USER),
-                    fetch_one=True,
-                )
-                st.session_state["selected_tag_id"] = str(new_tag_id)
-                st.toast(
-                    f"✅ Tagged new manoeuvre at {format_mmss(clicked_ts)} ({clicked_ts:.1f}s) by {ACTIVE_USER}!"
-                )
-                st.rerun()
+                action = player_event.get("action")
+
+                if action == "tag_manoeuvre":
+                    clicked_ts = float(player_event.get("timestamp", wave_ts))
+                    st.session_state["scrub_time"] = clicked_ts
+                    new_tag_id = execute_commit(
+                        """
+                        INSERT INTO public.manoeuvre_table (wave_id, tagged_at_sec, tagged_by, saved_at, is_deleted)
+                        VALUES (%s, %s, %s, NOW(), FALSE)
+                        RETURNING tag_id;
+                    """,
+                        (int(selected_wave_id), clicked_ts, ACTIVE_USER),
+                        fetch_one=True,
+                    )
+                    st.session_state["selected_tag_id"] = str(new_tag_id)
+                    st.toast(
+                        f"✅ Tagged new manoeuvre at {format_mmss(clicked_ts)} ({clicked_ts:.1f}s) by {ACTIVE_USER}!"
+                    )
+                    st.rerun()
+
+                elif action == "select_tag":
+                    clicked_tag_id = str(player_event.get("tag_id", ""))
+                    if clicked_tag_id and clicked_tag_id != st.session_state.get("selected_tag_id"):
+                        st.session_state["selected_tag_id"] = clicked_tag_id
+                        if "timestamp" in player_event:
+                            st.session_state["scrub_time"] = float(player_event["timestamp"])
+                        st.rerun()
 
         with st.expander("⏱️ Manual Timestamp Tagging / Fine Scrubbing"):
             c_input, c_btn = st.columns([1.3, 1.7])
@@ -1878,9 +2012,10 @@ if view_mode == "🎯 Notational Tagger":
                 ):
                     spec_parts.append(f"Exit: {tr['barrel_exit']}")
 
+                is_sel = str(tr["tag_id"]) == st.session_state.get("selected_tag_id")
                 sequence_rows.append(
                     {
-                        "Order": f"Manoeuvre #{idx}",
+                        "Order": f"🎯 Manoeuvre #{idx}" if is_sel else f"Manoeuvre #{idx}",
                         "Timestamp": format_mmss(t_sec),
                         "Time (s)": round(t_sec, 1),
                         "Rel. to Wave (s)": f"{t_sec - wave_ts:+.1f}s",
@@ -1953,7 +2088,9 @@ if view_mode == "🎯 Notational Tagger":
                 format_func=lambda x: tag_labels[x],
                 index=default_idx,
             )
-            st.session_state["selected_tag_id"] = active_tag_id
+            if active_tag_id != st.session_state.get("selected_tag_id"):
+                st.session_state["selected_tag_id"] = active_tag_id
+                st.rerun()
 
             active_row = tags_df[
                 tags_df["tag_id"].astype(str) == active_tag_id
@@ -1973,7 +2110,7 @@ if view_mode == "🎯 Notational Tagger":
                 else "N/A"
             )
             st.caption(
-                f"**Tag UUID:** `{active_tag_id}`  |  **Last Saved By:** `{active_row.get('tagged_by') or 'Unknown'}` at `{saved_at_str}`"
+                f"🟡 **Highlighted in Gold Circle on Timeline** &nbsp;|&nbsp; **Tag UUID:** `{active_tag_id}` &nbsp;|&nbsp; **Last Saved By:** `{active_row.get('tagged_by') or 'Unknown'}` at `{saved_at_str}`"
             )
 
             m_types_df = run_query(
