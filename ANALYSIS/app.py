@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -137,6 +138,200 @@ def execute_commit(query, params=None, fetch_one=False):
         conn.rollback()
         st.error(f"SQL Write Error: {e.pgerror or e}")
         return None
+
+
+# -------------------------------------------------------------
+# JUDGE COUNTRY FLAG & SCORE PANEL HELPERS
+# -------------------------------------------------------------
+COUNTRY_TO_ISO2 = {
+    # 3-letter WSL / IOC / ISO codes & full names
+    "AUS": "AU", "AUSTRALIA": "AU",
+    "USA": "US", "UNITED STATES": "US",
+    "BRA": "BR", "BRAZIL": "BR", "BRASIL": "BR",
+    "FRA": "FR", "FRANCE": "FR",
+    "ZAF": "ZA", "RSA": "ZA", "SOUTH AFRICA": "ZA",
+    "PRT": "PT", "POR": "PT", "PORTUGAL": "PT",
+    "JPN": "JP", "JAPAN": "JP",
+    "IDN": "ID", "INA": "ID", "INDONESIA": "ID",
+    "ESP": "ES", "SPAIN": "ES",
+    "ITA": "IT", "ITALY": "IT",
+    "GBR": "GB", "UK": "GB", "ENG": "GB", "GREAT BRITAIN": "GB",
+    "NZL": "NZ", "NEW ZEALAND": "NZ",
+    "PER": "PE", "PERU": "PE",
+    "CRI": "CR", "CRC": "CR", "COSTA RICA": "CR",
+    "MEX": "MX", "MEXICO": "MX",
+    "CAN": "CA", "CANADA": "CA",
+    "DEU": "DE", "GER": "DE", "GERMANY": "DE",
+    "ARG": "AR", "ARGENTINA": "AR",
+    "CHL": "CL", "CHI": "CL", "CHILE": "CL",
+    "MAR": "MA", "MOROCCO": "MA",
+    "PYF": "PF", "TAH": "PF", "TAHITI": "PF", "FRENCH POLYNESIA": "PF",
+    "NLD": "NL", "NED": "NL", "NETHERLANDS": "NL",
+    "IRL": "IE", "IRELAND": "IE",
+    "ISR": "IL", "ISRAEL": "IL",
+    "CHN": "CN", "CHINA": "CN",
+    "PHL": "PH", "PHI": "PH", "PHILIPPINES": "PH",
+    "SLV": "SV", "ESA": "SV", "EL SALVADOR": "SV",
+    "PAN": "PA", "PANAMA": "PA",
+    "ECU": "EC", "ECUADOR": "EC",
+    "URY": "UY", "URU": "UY", "URUGUAY": "UY",
+    "VEN": "VE", "VENEZUELA": "VE",
+    "PRI": "PR", "PUR": "PR", "PUERTO RICO": "PR",
+    "BRB": "BB", "BAR": "BB", "BARBADOS": "BB",
+    "JAM": "JM", "JAMAICA": "JM",
+    "FJI": "FJ", "FIJ": "FJ", "FIJI": "FJ",
+}
+
+
+def country_to_flag_emoji(country_str):
+    """Converts a 2-letter ISO code, 3-letter WSL/IOC code, or country name into a flag emoji."""
+    if not country_str or pd.isna(country_str):
+        return "🏳️"
+    c = str(country_str).strip().upper()
+    if not c:
+        return "🏳️"
+    # Special WSL surfing federations
+    if c in ("HAW", "HAWAII"):
+        return "🌺"
+    iso2 = c if (len(c) == 2 and c.isalpha()) else COUNTRY_TO_ISO2.get(c)
+    if iso2 and len(iso2) == 2 and iso2.isalpha():
+        return chr(127397 + ord(iso2[0])) + chr(127397 + ord(iso2[1]))
+    return "🏳️"
+
+
+def get_wave_judge_scores(
+    wave_id, heat_surfer_id=None, heat_id=None, surfer_id=None, wave_number=None
+):
+    """
+    Fetches the 5 individual judge scores & flags for a given wave.
+    Uses wave_id primarily, with a fallback on (heat_surfer_id, wave_number) or (heat_id, surfer_id, wave_number)
+    in case wave_id was not populated on some rows in wave_judge_score_table.
+    """
+    df = run_query(
+        """
+        SELECT DISTINCT ON (judge_order)
+            judge_order,
+            judge_country,
+            judge_flag_url,
+            judge_score,
+            official_wave_score
+        FROM public.wave_judge_score_table
+        WHERE wave_id = %s
+           OR (
+               wave_id IS NULL
+               AND wave_number = %s
+               AND (
+                   heat_surfer_id = %s
+                   OR (heat_id = %s AND surfer_id = %s)
+               )
+           )
+        ORDER BY judge_order ASC,
+                 CASE WHEN wave_id = %s THEN 0 ELSE 1 END ASC,
+                 judge_score_id DESC;
+        """,
+        (
+            int(wave_id),
+            int(wave_number) if pd.notna(wave_number) else -1,
+            int(heat_surfer_id) if pd.notna(heat_surfer_id) else -1,
+            int(heat_id) if pd.notna(heat_id) else -1,
+            int(surfer_id) if pd.notna(surfer_id) else -1,
+            int(wave_id),
+        ),
+    )
+    return df
+
+
+def render_judge_scores_panel(judge_df):
+    """Renders the 5 individual judge scores with country flags and high/low drop styling."""
+    if judge_df.empty:
+        st.caption(
+            "⚖️ *No individual judge scores recorded in `wave_judge_score_table` for this wave.*"
+        )
+        return
+
+    # Identify dropped high and low scores when 5 judges are present (WSL rule: drop highest & lowest)
+    dropped_orders = set()
+    valid_scores = judge_df[judge_df["judge_score"].notna()].copy()
+    if len(valid_scores) >= 5:
+        sorted_by_score = valid_scores.sort_values(
+            by=["judge_score", "judge_order"], ascending=[True, True]
+        )
+        low_order = int(sorted_by_score.iloc[0]["judge_order"])
+        high_order = int(sorted_by_score.iloc[-1]["judge_order"])
+        dropped_orders = {low_order, high_order}
+
+    st.markdown("##### ⚖️ Individual Judge Scores (5-Judge Panel)")
+    cols = st.columns(len(judge_df))
+
+    for col, (_, jrow) in zip(cols, judge_df.iterrows()):
+        j_order = int(jrow["judge_order"])
+        j_country = (
+            str(jrow["judge_country"]).strip().upper()
+            if pd.notna(jrow.get("judge_country"))
+            and str(jrow.get("judge_country")).strip()
+            else "N/A"
+        )
+        j_flag_url = (
+            str(jrow["judge_flag_url"]).strip()
+            if pd.notna(jrow.get("judge_flag_url"))
+            and str(jrow.get("judge_flag_url")).strip()
+            else ""
+        )
+        j_score = (
+            float(jrow["judge_score"])
+            if pd.notna(jrow.get("judge_score"))
+            else None
+        )
+        emoji_flag = country_to_flag_emoji(j_country)
+
+        is_dropped = j_order in dropped_orders
+        score_str = f"{j_score:.2f}" if j_score is not None else "N/A"
+
+        border_color = "#3b4252" if is_dropped else "#2ECC71"
+        bg_color = "#161922" if is_dropped else "#1a2421"
+        score_color = "#8b949e" if is_dropped else "#ffffff"
+        text_decor = "line-through" if is_dropped else "none"
+        status_badge = (
+            '<span style="font-size:10px; color:#8b949e; margin-left:4px;">(Dropped)</span>'
+            if is_dropped
+            else '<span style="font-size:10px; color:#2ECC71; margin-left:4px;">(Counted)</span>'
+            if len(valid_scores) >= 5
+            else ""
+        )
+
+        if j_flag_url:
+            safe_url = html.escape(j_flag_url, quote=True)
+            safe_country = html.escape(j_country)
+            flag_html = (
+                f'<img src="{safe_url}" alt="{safe_country}" '
+                f'style="height:18px; width:auto; vertical-align:middle; border-radius:2px; margin-right:6px;" '
+                f'onerror="this.style.display=\'none\'">'
+                f'<span style="vertical-align:middle;">{emoji_flag} {safe_country}</span>'
+            )
+        else:
+            safe_country = html.escape(j_country)
+            flag_html = f'<span style="font-size:16px; vertical-align:middle;">{emoji_flag}</span> <span style="vertical-align:middle;">{safe_country}</span>'
+
+        card_html = f"""
+        <div style="
+            background-color: {bg_color};
+            border: 1px solid {border_color};
+            border-radius: 8px;
+            padding: 10px 12px;
+            text-align: center;
+            margin-bottom: 6px;
+        ">
+            <div style="font-size: 12px; color: #b8dde1; font-weight: 600; margin-bottom: 4px;">
+                Judge {j_order} &nbsp;|&nbsp; {flag_html}
+            </div>
+            <div style="font-size: 22px; font-weight: 700; color: {score_color}; text-decoration: {text_decor};">
+                {score_str}
+            </div>
+            <div>{status_badge}</div>
+        </div>
+        """
+        with col:
+            st.markdown(card_html, unsafe_allow_html=True)
 
 
 # -------------------------------------------------------------
@@ -1333,6 +1528,16 @@ if view_mode == "🎯 Notational Tagger":
     m6.metric("Wave Timestamp", format_mmss(wave_ts))
     m7.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
 
+    # 5-Judge Panel Scores & Country Flags
+    judge_scores_df = get_wave_judge_scores(
+        wave_id=selected_wave_id,
+        heat_surfer_id=current_wave.get("heat_surfer_id"),
+        heat_id=current_wave.get("heat_id"),
+        surfer_id=current_wave.get("surfer_id"),
+        wave_number=current_wave.get("wave_number"),
+    )
+    render_judge_scores_panel(judge_scores_df)
+
     if pd.notna(current_wave.get("updated_by")) and str(
         current_wave.get("updated_by")
     ).strip():
@@ -2008,7 +2213,19 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
     tracker_df = run_query(
         f"""
         WITH {eff_wave_cte},
-        {man_cte}
+        {man_cte},
+        judge_pivoted AS (
+            SELECT
+                wave_id,
+                MAX(CASE WHEN judge_order = 1 THEN COALESCE(judge_country, '') || ': ' || ROUND(judge_score::numeric, 2)::text END) AS j1_disp,
+                MAX(CASE WHEN judge_order = 2 THEN COALESCE(judge_country, '') || ': ' || ROUND(judge_score::numeric, 2)::text END) AS j2_disp,
+                MAX(CASE WHEN judge_order = 3 THEN COALESCE(judge_country, '') || ': ' || ROUND(judge_score::numeric, 2)::text END) AS j3_disp,
+                MAX(CASE WHEN judge_order = 4 THEN COALESCE(judge_country, '') || ': ' || ROUND(judge_score::numeric, 2)::text END) AS j4_disp,
+                MAX(CASE WHEN judge_order = 5 THEN COALESCE(judge_country, '') || ': ' || ROUND(judge_score::numeric, 2)::text END) AS j5_disp
+            FROM public.wave_judge_score_table
+            WHERE wave_id IS NOT NULL
+            GROUP BY wave_id
+        )
         SELECT
             c.competition_id,
             c.competition_name,
@@ -2026,6 +2243,11 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             w.wave_id,
             w.wave_number,
             w.score AS wave_score,
+            jp.j1_disp,
+            jp.j2_disp,
+            jp.j3_disp,
+            jp.j4_disp,
+            jp.j5_disp,
             w.is_counted,
             w.front_back_side,
             w.priority_status,
@@ -2045,13 +2267,16 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
         JOIN public.round_table r ON h.round_id = r.round_id
         JOIN public.competition_table c ON r.competition_id = c.competition_id
         LEFT JOIN active_manoeuvres v ON v.wave_id = w.wave_id
+        LEFT JOIN judge_pivoted jp ON jp.wave_id = w.wave_id
         WHERE 1=1 {wave_filter_sql}
         GROUP BY
             c.competition_id, c.competition_name, c.event_year, c.tour,
             r.round_id, r.round_name, r.round_order,
             h.heat_id, h.heat_number, hs.heat_surfer_id,
             s.surfer_id, s.first_name, s.last_name, hs.jersey_colour,
-            w.wave_id, w.wave_number, w.score, w.is_counted, w.front_back_side,
+            w.wave_id, w.wave_number, w.score,
+            jp.j1_disp, jp.j2_disp, jp.j3_disp, jp.j4_disp, jp.j5_disp,
+            w.is_counted, w.front_back_side,
             w.priority_status, w.updated_by, w.updated_at
         ORDER BY
             c.event_year DESC NULLS LAST, c.competition_id DESC,
@@ -2063,6 +2288,21 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
     if tracker_df.empty:
         st.warning("No waves found matching the current sidebar filter criteria.")
         st.stop()
+
+    # Format Judge columns with flag emojis in the Tracker table
+    for j_idx in range(1, 6):
+        col_name = f"j{j_idx}_disp"
+        if col_name in tracker_df.columns:
+            def _fmt_j(val):
+                if pd.isna(val) or not str(val).strip():
+                    return "—"
+                parts = str(val).split(":", 1)
+                if len(parts) == 2:
+                    c_code = parts[0].strip()
+                    sc_val = parts[1].strip()
+                    return f"{country_to_flag_emoji(c_code)} {c_code} {sc_val}"
+                return str(val)
+            tracker_df[col_name] = tracker_df[col_name].apply(_fmt_j)
 
     tracker_df["is_notated"] = tracker_df["total_manoeuvres"] > 0
     tracker_df["notated_status"] = tracker_df["is_notated"].map(
@@ -2234,6 +2474,11 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
                 "wave_id",
                 "wave_number",
                 "wave_score",
+                "j1_disp",
+                "j2_disp",
+                "j3_disp",
+                "j4_disp",
+                "j5_disp",
                 "is_counted",
                 "direction_display",
                 "notated_status",
@@ -2256,6 +2501,11 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
                     "wave_id": "Wave ID",
                     "wave_number": "Wave #",
                     "wave_score": "Score",
+                    "j1_disp": "Judge 1",
+                    "j2_disp": "Judge 2",
+                    "j3_disp": "Judge 3",
+                    "j4_disp": "Judge 4",
+                    "j5_disp": "Judge 5",
                     "is_counted": "Counted",
                     "direction_display": "Direction",
                     "notated_status": "Status",
