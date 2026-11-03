@@ -144,6 +144,7 @@ def execute_commit(query, params=None, fetch_one=False):
 # JUDGE COUNTRY FLAG & SCORE PANEL HELPERS
 # -------------------------------------------------------------
 COUNTRY_TO_ISO2 = {
+    # 3-letter WSL / IOC / ISO codes & full names
     "AUS": "AU", "AUSTRALIA": "AU",
     "USA": "US", "UNITED STATES": "US",
     "BRA": "BR", "BRAZIL": "BR", "BRASIL": "BR",
@@ -189,6 +190,7 @@ def country_to_flag_emoji(country_str):
     c = str(country_str).strip().upper()
     if not c:
         return "🏳️"
+    # Special WSL surfing federations
     if c in ("HAW", "HAWAII"):
         return "🌺"
     iso2 = c if (len(c) == 2 and c.isalpha()) else COUNTRY_TO_ISO2.get(c)
@@ -200,6 +202,11 @@ def country_to_flag_emoji(country_str):
 def get_wave_judge_scores(
     wave_id, heat_surfer_id=None, heat_id=None, surfer_id=None, wave_number=None
 ):
+    """
+    Fetches the 5 individual judge scores & flags for a given wave.
+    Uses wave_id primarily, with a fallback on (heat_surfer_id, wave_number) or (heat_id, surfer_id, wave_number)
+    in case wave_id was not populated on some rows in wave_judge_score_table.
+    """
     df = run_query(
         """
         SELECT DISTINCT ON (judge_order)
@@ -235,12 +242,14 @@ def get_wave_judge_scores(
 
 
 def render_judge_scores_panel(judge_df):
+    """Renders the 5 individual judge scores with country flags and high/low drop styling."""
     if judge_df.empty:
         st.caption(
             "⚖️ *No individual judge scores recorded in `wave_judge_score_table` for this wave.*"
         )
         return
 
+    # Identify dropped high and low scores when 5 judges are present (WSL rule: drop highest & lowest)
     dropped_orders = set()
     valid_scores = judge_df[judge_df["judge_score"].notna()].copy()
     if len(valid_scores) >= 5:
@@ -329,6 +338,11 @@ def render_judge_scores_panel(judge_df):
 # RELIABILITY MODE SQL CTE BUILDERS
 # -------------------------------------------------------------
 def get_active_manoeuvres_cte(reliability_mode: bool):
+    """
+    Returns (cte_sql, params_tuple) for active manoeuvres.
+    - Standard Mode: pulls the most recent version of each tag_id across all users.
+    - Reliability Mode: pulls ONLY rows tagged by ACTIVE_USER, taking their most recent version.
+    """
     if reliability_mode:
         cte = """
         active_manoeuvres AS (
@@ -376,6 +390,13 @@ def get_active_manoeuvres_cte(reliability_mode: bool):
 
 
 def get_effective_wave_cte(reliability_mode: bool):
+    """
+    Returns (cte_sql, params_tuple) for effective wave metadata.
+    - Standard Mode: uses the latest edit across all users (from wave_table).
+    - Reliability Mode: uses ONLY edits made by ACTIVE_USER in wave_edit_log_table;
+      if ACTIVE_USER has not edited a wave yet, falls back to the initial system baseline
+      so another analyst's edits do not leak into Reliability Mode.
+    """
     if reliability_mode:
         cte = """
         effective_wave_table AS (
@@ -439,6 +460,7 @@ def get_effective_wave_cte(reliability_mode: bool):
 # TIME, BOOLEAN & NAVIGATION HELPERS
 # -------------------------------------------------------------
 def format_mmss(total_seconds):
+    """Converts total seconds into MM:SS or HH:MM:SS format."""
     if pd.isna(total_seconds):
         return "00:00"
     total_seconds = float(total_seconds)
@@ -452,6 +474,7 @@ def format_mmss(total_seconds):
 
 
 def parse_priority_bool(val):
+    """Safely converts PostgreSQL/Pandas/NumPy boolean or None to Python True/False/None."""
     if val is None or pd.isna(val):
         return None
     if isinstance(val, str):
@@ -465,6 +488,7 @@ def parse_priority_bool(val):
 
 
 def trigger_wave_jump(row_dict):
+    """Stages a jump payload to be applied before sidebar widgets render on the next rerun."""
     st.session_state["_pending_wave_jump"] = {
         "competition_id": int(row_dict["competition_id"]),
         "round_id": int(row_dict["round_id"]),
@@ -475,6 +499,7 @@ def trigger_wave_jump(row_dict):
     st.rerun()
 
 
+# Apply any pending wave jump BEFORE sidebar widgets are instantiated
 if "_pending_wave_jump" in st.session_state:
     jmp = st.session_state.pop("_pending_wave_jump")
     st.session_state["filter_sel_comp_id"] = jmp["competition_id"]
@@ -499,7 +524,8 @@ def extract_youtube_id(url):
 
 @st.cache_resource
 def get_yt_tagger_component():
-    comp_dir = os.path.join(tempfile.gettempdir(), "st_yt_surf_tagger_v4")
+    """Creates a lightweight bidirectional Streamlit component for one-click video tagging."""
+    comp_dir = os.path.join(tempfile.gettempdir(), "st_yt_surf_tagger_v3")
     os.makedirs(comp_dir, exist_ok=True)
     index_path = os.path.join(comp_dir, "index.html")
 
@@ -571,7 +597,6 @@ def get_yt_tagger_component():
         var playheadTraceIdx = null;
         var currentClipStart = 0.0;
         var currentClipEnd = 30.0;
-        var timelineInitialized = false;
 
         var tag = document.createElement('script');
         tag.src = "https://www.youtube.com/iframe_api";
@@ -629,7 +654,6 @@ def get_yt_tagger_component():
                 if (currentVideoId !== newVid) {
                     currentVideoId = newVid;
                     targetSec = newTargetSec;
-                    timelineInitialized = false;
                     player.cueVideoById({ videoId: currentVideoId, startSeconds: targetSec });
                 } else if (Math.abs(targetSec - newTargetSec) > 0.05) {
                     targetSec = newTargetSec;
@@ -731,18 +755,22 @@ def get_yt_tagger_component():
                 name: 'User Tags'
             };
 
+            // Circle highlight around the currently selected manoeuvre in the dropdown
             var selectedTagList = userTags.filter(t => String(t.tag_id) === selectedTagId);
             var selectedCircleTrace = {
                 x: selectedTagList.map(t => t.time),
                 y: selectedTagList.map(() => 0),
-                mode: 'markers',
+                mode: 'markers+text',
                 marker: {
-                    size: 26,
+                    size: 28,
                     color: 'rgba(255, 215, 0, 0.15)',
                     symbol: 'circle',
                     line: { width: 3.5, color: '#FFD700' }
                 },
-                hovertext: selectedTagList.map(t => '🎯 Currently Selected: ' + t.label),
+                text: selectedTagList.map(() => '🎯 EDITING'),
+                textposition: 'top center',
+                textfont: { color: '#FFD700', size: 10, family: 'sans-serif' },
+                hovertext: selectedTagList.map(t => '🎯 Currently Selected in Editor: ' + t.label),
                 hoverinfo: 'text',
                 showlegend: false
             };
@@ -766,6 +794,7 @@ def get_yt_tagger_component():
                 name: 'Air / Barrel'
             };
 
+            // Live Moving Video Playhead Bar
             var playheadTrace = {
                 x: [nowSec, nowSec],
                 y: [-0.98, 0.78],
@@ -809,12 +838,7 @@ def get_yt_tagger_component():
                 showlegend: false
             };
 
-            if (!timelineInitialized) {
-                Plotly.newPlot('timeline-plot', data, layout, {responsive: true, displayModeBar: false});
-                timelineInitialized = true;
-            } else {
-                Plotly.react('timeline-plot', data, layout, {responsive: true, displayModeBar: false});
-            }
+            Plotly.react('timeline-plot', data, layout, {responsive: true, displayModeBar: false});
 
             var plotElem = document.getElementById('timeline-plot');
             plotElem.removeAllListeners && plotElem.removeAllListeners('plotly_click');
@@ -828,6 +852,7 @@ def get_yt_tagger_component():
                         player.playVideo();
                         updatePlayheadPosition(targetSeek);
                     }
+                    // If the user clicked a tagged manoeuvre diamond, also select it in Streamlit
                     if (pt.customdata && String(pt.customdata) !== selectedTagId) {
                         setComponentValue({
                             action: "select_tag",
@@ -855,13 +880,16 @@ def get_yt_tagger_component():
                     },
                     [playheadTraceIdx]
                 );
+                // Auto-extend timeline x-axis if video plays beyond the right boundary
                 if (currentTimeSec > currentClipEnd + 1.0) {
                     currentClipEnd = currentTimeSec + 5.0;
                     Plotly.relayout('timeline-plot', {
                         'xaxis.range': [currentClipStart - 2, currentClipEnd + 2]
                     });
                 }
-            } catch (err) {}
+            } catch (err) {
+                // Ignore transient Plotly resize errors
+            }
         }
 
         function jumpToTarget() {
@@ -1508,6 +1536,7 @@ if view_mode == "🎯 Notational Tagger":
         )
         st.stop()
 
+    # Re-fetch fresh wave details respecting Reliability Mode
     fresh_wave_df = run_query(
         f"""
         WITH {eff_wave_cte}
@@ -1547,6 +1576,7 @@ if view_mode == "🎯 Notational Tagger":
         st.session_state["scrub_time"] = wave_ts
         st.session_state["last_wave_id"] = selected_wave_id
 
+    # Top Description Display
     bracket_disp = (
         str(current_wave["bracket_name"]).strip()
         if pd.notna(current_wave.get("bracket_name"))
@@ -1579,6 +1609,7 @@ if view_mode == "🎯 Notational Tagger":
         f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}` &nbsp;|&nbsp; {mode_badge}"
     )
 
+    # Header Metrics Bar
     fb_side = (
         str(current_wave["front_back_side"]).strip()
         if pd.notna(current_wave.get("front_back_side"))
@@ -1611,6 +1642,7 @@ if view_mode == "🎯 Notational Tagger":
     m6.metric("Wave Timestamp", format_mmss(wave_ts))
     m7.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
 
+    # 5-Judge Panel Scores & Country Flags
     judge_scores_df = get_wave_judge_scores(
         wave_id=selected_wave_id,
         heat_surfer_id=current_wave.get("heat_surfer_id"),
@@ -1649,6 +1681,7 @@ if view_mode == "🎯 Notational Tagger":
         man_params + (int(selected_wave_id),),
     )
 
+    # Pre-resolve the active selected_tag_id so the timeline circle highlight and right-hand dropdown stay in sync
     if not tags_df.empty:
         valid_tag_ids = list(tags_df["tag_id"].astype(str))
         if (
@@ -1711,6 +1744,12 @@ if view_mode == "🎯 Notational Tagger":
                         == round(float(current_wave["score"]), 2)
                     )
                 ].copy()
+
+    clip_start = max(0.0, wave_ts - 1.0)
+    clip_end = wave_ts + 30.0
+    if not tags_df.empty:
+        max_tag_sec = float(tags_df["tagged_at_sec"].max())
+        clip_end = max(clip_end, max_tag_sec + 3.0)
 
     col_vid, col_editor = st.columns([1.35, 1.0], gap="large")
 
@@ -1860,6 +1899,7 @@ if view_mode == "🎯 Notational Tagger":
                     )
                     clean_fb = new_fb.strip() if new_fb else None
 
+                    # 1. Update wave_table with latest values + user & timestamp
                     execute_commit(
                         """
                         UPDATE public.wave_table
@@ -1880,6 +1920,7 @@ if view_mode == "🎯 Notational Tagger":
                             int(selected_wave_id),
                         ),
                     )
+                    # 2. Append to wave_edit_log_table for full audit trail & Reliability Mode isolation
                     execute_commit(
                         """
                         INSERT INTO public.wave_edit_log_table (
@@ -1901,6 +1942,7 @@ if view_mode == "🎯 Notational Tagger":
                     st.toast(f"✅ Wave details updated by {ACTIVE_USER}!")
                     st.rerun()
 
+        # Ordered Wave Marker & Manoeuvre Sequence Table
         st.subheader("📋 Wave Marker & Ordered Manoeuvre Sequence")
 
         sequence_rows = []
@@ -2131,8 +2173,8 @@ if view_mode == "🎯 Notational Tagger":
 
             with st.form("manoeuvre_annotation_form"):
                 raw_tag_sec = float(active_row["tagged_at_sec"])
-                min_allowed = min(0.0, raw_tag_sec)
-                max_allowed = raw_tag_sec + 60.0
+                min_allowed = min(float(clip_start), raw_tag_sec)
+                max_allowed = max(float(clip_end), raw_tag_sec + 10.0)
 
                 edited_time_sec = st.number_input(
                     "Tagged Video Timestamp (sec)",
@@ -2384,6 +2426,7 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
         st.warning("No waves found matching the current sidebar filter criteria.")
         st.stop()
 
+    # Format Judge columns with flag emojis in the Tracker table
     for j_idx in range(1, 6):
         col_name = f"j{j_idx}_disp"
         if col_name in tracker_df.columns:
@@ -2409,6 +2452,7 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
         .replace("", "Unassigned")
     )
 
+    # Filter Bar
     with st.expander(
         "🔍 Filter Competitions, Rounds, Heats, Surfers & Notation Status",
         expanded=True,
@@ -2479,6 +2523,7 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
 
     filtered_df = filtered_df.reset_index(drop=True)
 
+    # Top KPI Summary Metrics
     total_waves_cnt = len(filtered_df)
     notated_waves_cnt = int(filtered_df["is_notated"].sum())
     pct_notated = (
