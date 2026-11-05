@@ -490,6 +490,7 @@ def get_effective_wave_cte(reliability_mode: bool):
                 w.wave_number,
                 w.score,
                 w.is_counted,
+                COALESCE(w.is_zeroed_by_interference, FALSE) AS is_zeroed_by_interference,
                 w.hf_wave_id,
                 CASE WHEN user_edit.wave_id IS NOT NULL THEN user_edit.priority_status ELSE init_edit.priority_status END AS priority_status,
                 CASE WHEN user_edit.wave_id IS NOT NULL THEN user_edit.front_back_side ELSE init_edit.front_back_side END AS front_back_side,
@@ -527,6 +528,7 @@ def get_effective_wave_cte(reliability_mode: bool):
                 w.wave_number,
                 w.score,
                 w.is_counted,
+                COALESCE(w.is_zeroed_by_interference, FALSE) AS is_zeroed_by_interference,
                 w.hf_wave_id,
                 w.priority_status,
                 w.front_back_side,
@@ -1275,13 +1277,15 @@ if advanced_id_mode:
         WITH {eff_wave_cte}
         SELECT
             w.wave_id, w.wave_number, w.score, w.priority_status,
-            w.front_back_side, w.is_counted, w.updated_by, w.updated_at,
+            w.front_back_side, w.is_counted, w.is_zeroed_by_interference,
+            w.updated_by, w.updated_at,
             COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
             COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
             c.competition_id, c.competition_name, c.competition_location, c.event_year, c.tour,
             r.round_id, r.round_name, r.round_division,
             h.heat_id, h.heat_number, h.heat_date, h.condition_id,
             hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
+            hs.total_heat_score, hs.place_in_heat,
             s.first_name || ' ' || s.last_name AS surfer_name,
             ham_meta.bracket_name, ham_meta.heat_label,
             ec.observation_hour, ec.wave_height_m, ec.wave_period_s, ec.wave_direction_deg,
@@ -1557,13 +1561,15 @@ else:
                         WITH {eff_wave_cte}
                         SELECT
                             w.wave_id, w.wave_number, w.score, w.priority_status,
-                            w.front_back_side, w.is_counted, w.updated_by, w.updated_at,
+                            w.front_back_side, w.is_counted, w.is_zeroed_by_interference,
+                            w.updated_by, w.updated_at,
                             COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
                             COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
                             c.competition_id, c.competition_name, c.competition_location, c.event_year, c.tour,
                             r.round_id, r.round_name, r.round_division,
                             h.heat_id, h.heat_number, h.heat_date, h.condition_id,
                             hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
+                            hs.total_heat_score, hs.place_in_heat,
                             s.first_name || ' ' || s.last_name AS surfer_name,
                             ham_meta.bracket_name, ham_meta.heat_label,
                             ec.observation_hour, ec.wave_height_m, ec.wave_period_s, ec.wave_direction_deg,
@@ -1607,6 +1613,7 @@ else:
                                 f"Wave #{r['wave_number']} (ID: {r['wave_id']}) — "
                                 f"Score: {r['score'] if pd.notna(r['score']) else 'N/A'}"
                                 + (" ⭐" if r.get("is_counted") else "")
+                                + (" 🚨" if r.get("is_zeroed_by_interference") else "")
                                 + (
                                     f" [{r['front_back_side']}]"
                                     if pd.notna(r.get("front_back_side"))
@@ -1671,7 +1678,8 @@ if view_mode == "🎯 Notational Tagger":
         f"""
         WITH {eff_wave_cte}
         SELECT w.wave_id, w.wave_number, w.score, w.priority_status,
-               w.front_back_side, w.is_counted, w.video_url AS raw_video_url,
+               w.front_back_side, w.is_counted, w.is_zeroed_by_interference,
+               w.video_url AS raw_video_url,
                w.wave_timestamp_sec AS raw_wave_ts, w.updated_by, w.updated_at
         FROM effective_wave_table w
         WHERE w.wave_id = %s;
@@ -1683,6 +1691,7 @@ if view_mode == "🎯 Notational Tagger":
         current_wave["priority_status"] = fw["priority_status"]
         current_wave["front_back_side"] = fw["front_back_side"]
         current_wave["is_counted"] = fw["is_counted"]
+        current_wave["is_zeroed_by_interference"] = fw["is_zeroed_by_interference"]
         current_wave["updated_by"] = fw["updated_by"]
         current_wave["updated_at"] = fw["updated_at"]
         if pd.notna(fw["raw_video_url"]) and str(fw["raw_video_url"]).strip():
@@ -1756,12 +1765,25 @@ if view_mode == "🎯 Notational Tagger":
         else "No"
     )
 
+    is_interf = (
+        pd.notna(current_wave.get("is_zeroed_by_interference"))
+        and bool(current_wave.get("is_zeroed_by_interference"))
+    )
+    interf_str = "Yes 🚨" if is_interf else "No"
+
+    heat_score_val = current_wave.get("total_heat_score")
+    heat_score_str = (
+        f"{float(heat_score_val):.2f} pts"
+        if pd.notna(heat_score_val)
+        else "N/A"
+    )
+
     prio_bool = parse_priority_bool(current_wave.get("priority_status"))
     prio_disp = (
         "Yes" if prio_bool is True else ("No" if prio_bool is False else "None")
     )
 
-    m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+    m1, m2, m3, m4, m5, m6, m7, m8, m9 = st.columns(9)
     m1.metric("Wave ID", f"#{selected_wave_id} (W{current_wave['wave_number']})")
     m2.metric(
         "Wave Score",
@@ -1769,11 +1791,20 @@ if view_mode == "🎯 Notational Tagger":
         if pd.notna(current_wave["score"])
         else "N/A",
     )
-    m3.metric("Direction", fb_side)
-    m4.metric("Counted", is_cnt_str)
-    m5.metric("Priority", prio_disp)
-    m6.metric("Wave Timestamp", format_mmss(wave_ts))
-    m7.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
+    m3.metric("Heat Score", heat_score_str)
+    m4.metric("Direction", fb_side)
+    m5.metric("Counted", is_cnt_str)
+    m6.metric(
+        "Interference",
+        interf_str,
+        help=(
+            "Flagged via `is_zeroed_by_interference` (Tier 1: 2nd-best wave halved; "
+            "Tier 2: best wave halved; Tier 3: best wave zeroed)."
+        ),
+    )
+    m7.metric("Priority", prio_disp)
+    m8.metric("Wave Timestamp", format_mmss(wave_ts))
+    m9.metric("Active Scrub Time", format_mmss(st.session_state["scrub_time"]))
 
     # 5-Judge Panel Scores & Country Flags
     judge_scores_df = get_wave_judge_scores(
@@ -2523,6 +2554,7 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             s.surfer_id,
             s.first_name || ' ' || s.last_name AS surfer_name,
             hs.jersey_colour,
+            hs.total_heat_score,
             w.wave_id,
             w.wave_number,
             w.score AS wave_score,
@@ -2532,6 +2564,7 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             jp.j4_disp,
             jp.j5_disp,
             w.is_counted,
+            w.is_zeroed_by_interference,
             w.front_back_side,
             w.priority_status,
             w.updated_by AS wave_updated_by,
@@ -2557,9 +2590,10 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             r.round_id, r.round_name, r.round_order,
             h.heat_id, h.heat_number, hs.heat_surfer_id,
             s.surfer_id, s.first_name, s.last_name, hs.jersey_colour,
+            hs.total_heat_score,
             w.wave_id, w.wave_number, w.score,
             jp.j1_disp, jp.j2_disp, jp.j3_disp, jp.j4_disp, jp.j5_disp,
-            w.is_counted, w.front_back_side,
+            w.is_counted, w.is_zeroed_by_interference, w.front_back_side,
             w.priority_status, w.updated_by, w.updated_at
         ORDER BY
             c.event_year DESC NULLS LAST, c.competition_id DESC,
@@ -2590,6 +2624,12 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
     tracker_df["is_notated"] = tracker_df["total_manoeuvres"] > 0
     tracker_df["notated_status"] = tracker_df["is_notated"].map(
         {True: "✅ Notated (≥1 Manoeuvre)", False: "⏳ Unnotated (0 Manoeuvres)"}
+    )
+    tracker_df["interference_display"] = (
+        tracker_df["is_zeroed_by_interference"]
+        .fillna(False)
+        .astype(bool)
+        .map({True: "Yes 🚨", False: "No"})
     )
     tracker_df["heat_display"] = "Heat " + tracker_df["heat_number"].astype(str)
     tracker_df["direction_display"] = (
@@ -2757,12 +2797,14 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
                 "wave_id",
                 "wave_number",
                 "wave_score",
+                "total_heat_score",
                 "j1_disp",
                 "j2_disp",
                 "j3_disp",
                 "j4_disp",
                 "j5_disp",
                 "is_counted",
+                "interference_display",
                 "direction_display",
                 "notated_status",
                 "total_manoeuvres",
@@ -2784,12 +2826,14 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
                     "wave_id": "Wave ID",
                     "wave_number": "Wave #",
                     "wave_score": "Score",
+                    "total_heat_score": "Heat Score",
                     "j1_disp": "Judge 1",
                     "j2_disp": "Judge 2",
                     "j3_disp": "Judge 3",
                     "j4_disp": "Judge 4",
                     "j5_disp": "Judge 5",
                     "is_counted": "Counted",
+                    "interference_display": "Interference",
                     "direction_display": "Direction",
                     "notated_status": "Status",
                     "total_manoeuvres": "Total Manoeuvres",
@@ -2886,7 +2930,8 @@ elif view_mode == "📊 Audit Log & Export":
             SELECT c.competition_name, r.round_name, h.heat_number,
                    s.first_name || ' ' || s.last_name AS surfer,
                    w.wave_id, w.wave_number, w.score AS wave_score,
-                   w.front_back_side, w.is_counted, w.priority_status,
+                   hs.total_heat_score,
+                   w.front_back_side, w.is_counted, w.is_zeroed_by_interference, w.priority_status,
                    w.updated_by AS wave_updated_by, w.updated_at AS wave_updated_at,
                    v.tag_id, v.tagged_at_sec, v.manoeuvre_name, v.manoeuvre_category,
                    v.completion, v.location, v.aerial_grab, v.aerial_landing,
