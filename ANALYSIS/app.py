@@ -199,6 +199,25 @@ def country_to_flag_emoji(country_str):
     return "🏳️"
 
 
+def deg_to_compass(deg):
+    """Converts degrees (0-360) into a 16-point compass direction."""
+    if pd.isna(deg):
+        return ""
+    dirs = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+        "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+    ]
+    ix = int(round(float(deg) / 22.5)) % 16
+    return dirs[ix]
+
+
+def is_end_of_wave_name(name_val):
+    """Checks if a manoeuvre name represents 'End Of Wave'."""
+    if pd.isna(name_val) or not name_val:
+        return False
+    return str(name_val).strip().lower() == "end of wave"
+
+
 def get_wave_judge_scores(
     wave_id, heat_surfer_id=None, heat_id=None, surfer_id=None, wave_number=None
 ):
@@ -332,6 +351,71 @@ def render_judge_scores_panel(judge_df):
         """
         with col:
             st.markdown(card_html, unsafe_allow_html=True)
+
+
+def render_event_conditions_banner(wave_row):
+    """Renders break details and ERA5 weather/wave conditions below the competition header."""
+    parts = []
+
+    # Break info
+    break_name = wave_row.get("break_name")
+    if pd.notna(break_name) and str(break_name).strip():
+        b_meta = []
+        if pd.notna(wave_row.get("break_type")) and str(wave_row.get("break_type")).strip():
+            b_meta.append(str(wave_row["break_type"]).strip())
+        if pd.notna(wave_row.get("break_handedness")) and str(wave_row.get("break_handedness")).strip():
+            b_meta.append(str(wave_row["break_handedness"]).strip())
+        meta_str = f" ({', '.join(b_meta)})" if b_meta else ""
+        parts.append(f"📍 **Break:** `{str(break_name).strip()}{meta_str}`")
+    elif pd.notna(wave_row.get("competition_location")) and str(wave_row.get("competition_location")).strip():
+        parts.append(f"📍 **Location:** `{str(wave_row['competition_location']).strip()}`")
+
+    # Wave Height
+    if pd.notna(wave_row.get("wave_height_m")):
+        wh_m = float(wave_row["wave_height_m"])
+        wh_ft = wh_m * 3.28084
+        parts.append(f"🌊 **Wave Height:** `{wh_m:.2f} m ({wh_ft:.1f} ft)`")
+
+    # Wave Period
+    if pd.notna(wave_row.get("wave_period_s")):
+        wp_s = float(wave_row["wave_period_s"])
+        parts.append(f"⏱️ **Period:** `{wp_s:.1f} s`")
+
+    # Swell / Wave Direction
+    if pd.notna(wave_row.get("wave_direction_deg")):
+        w_deg = float(wave_row["wave_direction_deg"])
+        w_comp = deg_to_compass(w_deg)
+        parts.append(f"🧭 **Swell Dir:** `{w_deg:.0f}° ({w_comp})`")
+
+    # Wind Speed & Direction
+    if pd.notna(wave_row.get("wind_speed_kmh")):
+        wnd_kmh = float(wave_row["wind_speed_kmh"])
+        wnd_kts = wnd_kmh * 0.539957
+        if pd.notna(wave_row.get("wind_direction_deg")):
+            wnd_deg = float(wave_row["wind_direction_deg"])
+            wnd_comp = deg_to_compass(wnd_deg)
+            parts.append(
+                f"💨 **Wind:** `{wnd_kmh:.1f} km/h ({wnd_kts:.1f} kts) @ {wnd_deg:.0f}° ({wnd_comp})`"
+            )
+        else:
+            parts.append(f"💨 **Wind:** `{wnd_kmh:.1f} km/h ({wnd_kts:.1f} kts)`")
+
+    # Surface Pressure
+    if pd.notna(wave_row.get("surface_pressure_hpa")):
+        pres = float(wave_row["surface_pressure_hpa"])
+        parts.append(f"🌡️ **Pressure:** `{pres:.0f} hPa`")
+
+    # Observation Hour
+    if pd.notna(wave_row.get("observation_hour")):
+        obs_str = str(wave_row["observation_hour"])[:16]
+        parts.append(f"🕒 **Observed:** `{obs_str}`")
+
+    if parts:
+        st.markdown(" &nbsp;|&nbsp; ".join(parts))
+    else:
+        st.caption(
+            "🌊 *Event Conditions: No ERA5 condition record linked to this heat (`condition_id` is NULL).*"
+        )
 
 
 # -------------------------------------------------------------
@@ -525,7 +609,7 @@ def extract_youtube_id(url):
 @st.cache_resource
 def get_yt_tagger_component():
     """Creates a lightweight bidirectional Streamlit component for one-click video tagging."""
-    comp_dir = os.path.join(tempfile.gettempdir(), "st_yt_surf_tagger_v3")
+    comp_dir = os.path.join(tempfile.gettempdir(), "st_yt_surf_tagger_v4")
     os.makedirs(comp_dir, exist_ok=True)
     index_path = os.path.join(comp_dir, "index.html")
 
@@ -565,7 +649,7 @@ def get_yt_tagger_component():
             <button onclick="seekBy(0.2)">+0.2s ▶</button>
             <button onclick="seekBy(1.0)">+1s ⏩</button>
             <button id="tag-now-btn" onclick="tagManoeuvreNow()">➕ Tag Manoeuvre Here</button>
-            <button onclick="jumpToTarget()" id="wave-start-btn">🎯 Wave Start</button>
+            <button onclick="jumpToWaveStart()" id="wave-start-btn">🎯 Wave Start</button>
         </div>
     </div>
 
@@ -586,6 +670,7 @@ def get_yt_tagger_component():
 
         var player = null;
         var currentVideoId = null;
+        var currentWaveId = null;
         var targetSec = 0.0;
         var waveStartSec = 0.0;
         var wslMarkers = [];
@@ -624,16 +709,18 @@ def get_yt_tagger_component():
 
         function initOrUpdatePlayer(args) {
             var newVid = args.yt_id;
+            var newWaveId = String(args.wave_id || "");
             var newTargetSec = parseFloat(args.jump_target_sec || 0);
             waveStartSec = parseFloat(args.wave_start_sec || 0);
             wslMarkers = JSON.parse(args.wsl_json || "[]");
             userTags = JSON.parse(args.tag_json || "[]");
             selectedTagId = String(args.selected_tag_id || "");
 
-            document.getElementById('wave-start-btn').innerText = "🎯 Wave Start (" + newTargetSec.toFixed(1) + "s)";
+            document.getElementById('wave-start-btn').innerText = "🎯 Wave Start (" + waveStartSec.toFixed(1) + "s)";
 
             if (!player) {
                 currentVideoId = newVid;
+                currentWaveId = newWaveId;
                 targetSec = newTargetSec;
                 player = new YT.Player('youtube-player', {
                     height: '340',
@@ -653,8 +740,15 @@ def get_yt_tagger_component():
             } else {
                 if (currentVideoId !== newVid) {
                     currentVideoId = newVid;
+                    currentWaveId = newWaveId;
                     targetSec = newTargetSec;
                     player.cueVideoById({ videoId: currentVideoId, startSeconds: targetSec });
+                } else if (currentWaveId !== newWaveId) {
+                    currentWaveId = newWaveId;
+                    targetSec = newTargetSec;
+                    if (player.seekTo) {
+                        player.seekTo(targetSec, true);
+                    }
                 } else if (Math.abs(targetSec - newTargetSec) > 0.05) {
                     targetSec = newTargetSec;
                     if (player.seekTo) {
@@ -690,19 +784,25 @@ def get_yt_tagger_component():
         }
 
         function buildTimeline() {
+            // Fixed scale anchored strictly to waveStartSec and tagged manoeuvres
             var clipStart = Math.max(0, waveStartSec - 1.0);
             var clipEnd = waveStartSec + 30.0;
 
             if (userTags.length > 0) {
-                var maxTag = Math.max(...userTags.map(t => t.time));
-                if (maxTag > clipEnd) clipEnd = maxTag + 3.0;
+                var maxTag = Math.max.apply(null, userTags.map(function(t) { return t.time; }));
+                if (maxTag + 3.0 > clipEnd) {
+                    clipEnd = maxTag + 3.0;
+                }
+                var minTag = Math.min.apply(null, userTags.map(function(t) { return t.time; }));
+                if (minTag - 1.0 < clipStart) {
+                    clipStart = Math.max(0, minTag - 1.0);
+                }
             }
-
-            var nowSec = getActivePlayTime();
-            if (nowSec > clipEnd) clipEnd = nowSec + 3.0;
 
             currentClipStart = clipStart;
             currentClipEnd = clipEnd;
+
+            var nowSec = getActivePlayTime();
 
             var lineTrace = {
                 x: [clipStart, clipEnd],
@@ -713,83 +813,88 @@ def get_yt_tagger_component():
                 showlegend: false
             };
 
+            // Blue Wave Start Marker (Locked at waveStartSec)
             var waveStartTrace = {
                 x: [waveStartSec],
                 y: [0],
                 mode: 'markers',
-                marker: { size: 14, color: '#003789', symbol: 'line-ns-open', line: { width: 3, color: '#3b82f6' } },
+                marker: { size: 16, color: '#003789', symbol: 'line-ns-open', line: { width: 3.5, color: '#3b82f6' } },
                 text: ["Wave Start (" + waveStartSec.toFixed(1) + "s)"],
                 hoverinfo: 'text',
                 showlegend: false
             };
 
             var wslTrace = {
-                x: wslMarkers.map(m => m.time),
-                y: wslMarkers.map(() => 0),
+                x: wslMarkers.map(function(m) { return m.time; }),
+                y: wslMarkers.map(function() { return 0; }),
                 mode: 'markers',
                 marker: { size: 12, color: '#9b59b6', symbol: 'square' },
-                text: wslMarkers.map(m => m.label),
+                text: wslMarkers.map(function(m) { return m.label; }),
                 hoverinfo: 'text',
                 name: 'WSL Markers'
             };
 
             var tagTrace = {
-                x: userTags.map(t => t.time),
-                y: userTags.map(() => 0),
+                x: userTags.map(function(t) { return t.time; }),
+                y: userTags.map(function() { return 0; }),
                 mode: 'markers+text',
                 marker: {
-                    size: userTags.map(t => String(t.tag_id) === selectedTagId ? 16 : 14),
-                    color: userTags.map(t => t.color),
-                    symbol: 'diamond',
+                    size: userTags.map(function(t) {
+                        var base = t.is_end_of_wave ? 15 : 14;
+                        return String(t.tag_id) === selectedTagId ? base + 2 : base;
+                    }),
+                    color: userTags.map(function(t) { return t.color; }),
+                    symbol: userTags.map(function(t) { return t.symbol || 'diamond'; }),
                     line: {
-                        width: userTags.map(t => String(t.tag_id) === selectedTagId ? 2.5 : 1),
-                        color: userTags.map(t => String(t.tag_id) === selectedTagId ? '#FFD700' : '#111111')
+                        width: userTags.map(function(t) { return String(t.tag_id) === selectedTagId ? 2.5 : 1; }),
+                        color: userTags.map(function(t) { return String(t.tag_id) === selectedTagId ? '#FFD700' : '#111111'; })
                     }
                 },
-                text: userTags.map((t, idx) => "#" + (idx + 1)),
+                text: userTags.map(function(t, idx) {
+                    return t.display_text ? t.display_text : ("#" + (idx + 1));
+                }),
                 textposition: 'top center',
                 textfont: { color: 'white', size: 11 },
-                customdata: userTags.map(t => String(t.tag_id)),
-                hovertext: userTags.map(t => t.label),
+                customdata: userTags.map(function(t) { return String(t.tag_id); }),
+                hovertext: userTags.map(function(t) { return t.label; }),
                 hoverinfo: 'text',
                 name: 'User Tags'
             };
 
-            // Circle highlight around the currently selected manoeuvre in the dropdown
-            var selectedTagList = userTags.filter(t => String(t.tag_id) === selectedTagId);
+            // Yellow circle highlight around the currently selected manoeuvre (NO "Editing" text)
+            var selectedTagList = userTags.filter(function(t) { return String(t.tag_id) === selectedTagId; });
             var selectedCircleTrace = {
-                x: selectedTagList.map(t => t.time),
-                y: selectedTagList.map(() => 0),
-                mode: 'markers+text',
+                x: selectedTagList.map(function(t) { return t.time; }),
+                y: selectedTagList.map(function() { return 0; }),
+                mode: 'markers',
                 marker: {
                     size: 28,
                     color: 'rgba(255, 215, 0, 0.15)',
                     symbol: 'circle',
                     line: { width: 3.5, color: '#FFD700' }
                 },
-                text: selectedTagList.map(() => '🎯 EDITING'),
-                textposition: 'top center',
-                textfont: { color: '#FFD700', size: 10, family: 'sans-serif' },
-                hovertext: selectedTagList.map(t => '🎯 Currently Selected in Editor: ' + t.label),
+                hovertext: selectedTagList.map(function(t) { return '🟡 Active in Editor: ' + t.label; }),
                 hoverinfo: 'text',
                 showlegend: false
             };
 
-            var specialTags = userTags.filter(t => t.category === 'air' || t.category === 'tube' || t.category === 'barrel');
+            var specialTags = userTags.filter(function(t) {
+                return !t.is_end_of_wave && (t.category === 'air' || t.category === 'tube' || t.category === 'barrel');
+            });
             var specialTrace = {
-                x: specialTags.map(t => t.time),
-                y: specialTags.map(() => -0.58),
+                x: specialTags.map(function(t) { return t.time; }),
+                y: specialTags.map(function() { return -0.58; }),
                 mode: 'markers+text',
                 marker: {
                     size: 13,
-                    color: specialTags.map(t => t.category === 'air' ? '#00E5FF' : '#38BDF8'),
-                    symbol: specialTags.map(t => t.category === 'air' ? 'triangle-up' : 'circle-open-dot'),
+                    color: specialTags.map(function(t) { return t.category === 'air' ? '#00E5FF' : '#38BDF8'; }),
+                    symbol: specialTags.map(function(t) { return t.category === 'air' ? 'triangle-up' : 'circle-open-dot'; }),
                     line: { width: 2, color: '#ffffff' }
                 },
-                text: specialTags.map(t => t.category === 'air' ? '✈️ AIR' : '🌊 BBL'),
+                text: specialTags.map(function(t) { return t.category === 'air' ? '✈️ AIR' : '🌊 BBL'; }),
                 textposition: 'bottom center',
                 textfont: { color: '#7dd3fc', size: 10 },
-                hovertext: specialTags.map(t => (t.category === 'air' ? '✈️ Aerial: ' : '🌊 Barrel: ') + t.label),
+                hovertext: specialTags.map(function(t) { return (t.category === 'air' ? '✈️ Aerial: ' : '🌊 Barrel: ') + t.label; }),
                 hoverinfo: 'text',
                 name: 'Air / Barrel'
             };
@@ -825,14 +930,15 @@ def get_yt_tagger_component():
                 margin: { l: 20, r: 20, t: 14, b: 28 },
                 xaxis: {
                     title: {
-                        text: '🔴 Red Bar = Live Video Playhead  |  🟡 Gold Circle = Selected Tag  |  ⚡ Click marker to seek',
+                        text: '🔴 Red Bar = Live Playhead  |  🔵 Blue Line = Wave Start  |  🟡 Gold Circle = Active Tag  |  ⚡ Click timeline to seek video',
                         font: { size: 11, color: '#b8dde1' }
                     },
                     range: [clipStart - 2, clipEnd + 2],
+                    fixedrange: true,
                     showgrid: true,
                     gridcolor: '#262730'
                 },
-                yaxis: { visible: false, range: [-1.18, 1.05] },
+                yaxis: { visible: false, range: [-1.18, 1.05], fixedrange: true },
                 plot_bgcolor: 'rgba(0,0,0,0)',
                 paper_bgcolor: 'rgba(0,0,0,0)',
                 showlegend: false
@@ -841,7 +947,9 @@ def get_yt_tagger_component():
             Plotly.react('timeline-plot', data, layout, {responsive: true, displayModeBar: false});
 
             var plotElem = document.getElementById('timeline-plot');
-            plotElem.removeAllListeners && plotElem.removeAllListeners('plotly_click');
+            if (plotElem.removeAllListeners) {
+                plotElem.removeAllListeners('plotly_click');
+            }
             plotElem.on('plotly_click', function(evt) {
                 if (evt.points && evt.points.length > 0) {
                     var pt = evt.points[0];
@@ -852,15 +960,7 @@ def get_yt_tagger_component():
                         player.playVideo();
                         updatePlayheadPosition(targetSeek);
                     }
-                    // If the user clicked a tagged manoeuvre diamond, also select it in Streamlit
-                    if (pt.customdata && String(pt.customdata) !== selectedTagId) {
-                        setComponentValue({
-                            action: "select_tag",
-                            tag_id: String(pt.customdata),
-                            timestamp: clickedTime,
-                            nonce: Date.now()
-                        });
-                    }
+                    // Client-side seek only: do NOT auto-switch the Streamlit dropdown to avoid rerun lag
                 }
             });
         }
@@ -880,23 +980,17 @@ def get_yt_tagger_component():
                     },
                     [playheadTraceIdx]
                 );
-                // Auto-extend timeline x-axis if video plays beyond the right boundary
-                if (currentTimeSec > currentClipEnd + 1.0) {
-                    currentClipEnd = currentTimeSec + 5.0;
-                    Plotly.relayout('timeline-plot', {
-                        'xaxis.range': [currentClipStart - 2, currentClipEnd + 2]
-                    });
-                }
             } catch (err) {
                 // Ignore transient Plotly resize errors
             }
         }
 
-        function jumpToTarget() {
+        function jumpToWaveStart() {
             if (player && player.seekTo) {
-                player.seekTo(targetSec, true);
+                var seekTarget = Math.max(0, waveStartSec - 1.0);
+                player.seekTo(seekTarget, true);
                 player.pauseVideo();
-                updatePlayheadPosition(targetSec);
+                updatePlayheadPosition(seekTarget);
             }
         }
 
@@ -956,21 +1050,25 @@ def get_yt_tagger_component():
     with open(index_path, "w", encoding="utf-8") as f:
         f.write(html_code)
 
-    return components.declare_component("yt_surf_tagger", path=comp_dir)
+    return components.declare_component("yt_surf_tagger_v4", path=comp_dir)
 
 
 yt_surf_tagger = get_yt_tagger_component()
 
 
 def render_interactive_youtube_player_with_timeline(
-    url, start_sec, tags_df, wsl_markers_df, wave_id, selected_tag_id=None
+    url,
+    wave_start_sec,
+    jump_target_sec,
+    tags_df,
+    wsl_markers_df,
+    wave_id,
+    selected_tag_id=None,
 ):
     yt_id = extract_youtube_id(url)
     if not yt_id:
         st.warning("No valid YouTube URL found for this wave.")
         return None
-
-    jump_target_sec = max(0.0, float(start_sec) - 1.0)
 
     wsl_data = []
     if not wsl_markers_df.empty:
@@ -988,6 +1086,12 @@ def render_interactive_youtube_player_with_timeline(
     tag_data = []
     if not tags_df.empty:
         for i, (_, r) in enumerate(tags_df.iterrows()):
+            m_name = (
+                str(r["manoeuvre_name"]).strip()
+                if pd.notna(r.get("manoeuvre_name"))
+                else ""
+            )
+            is_eow = is_end_of_wave_name(m_name)
             cat_str = (
                 str(r["manoeuvre_category"]).strip().lower()
                 if pd.notna(r.get("manoeuvre_category"))
@@ -998,20 +1102,35 @@ def render_interactive_youtube_player_with_timeline(
                 if pd.notna(r.get("tagged_by")) and str(r["tagged_by"]).strip()
                 else ""
             )
+
+            if is_eow:
+                marker_color = "#9B59B6"  # Purple for End Of Wave
+                marker_symbol = "x"
+                display_txt = "❌"
+                hover_lbl = f"❌ #{i + 1}: End Of Wave{tagger_suffix}"
+            else:
+                marker_color = (
+                    "#2ECC71"
+                    if r["completion"] == "complete"
+                    else (
+                        "#E74C3C"
+                        if r["completion"] == "incomplete"
+                        else "#F39C12"
+                    )
+                )
+                marker_symbol = "diamond"
+                display_txt = f"#{i + 1}"
+                hover_lbl = f"#{i + 1}: {m_name or 'Unassigned'} ({r['completion'] or 'Pending'}){tagger_suffix}"
+
             tag_data.append(
                 {
                     "tag_id": str(r["tag_id"]),
                     "time": float(r["tagged_at_sec"]),
-                    "label": f"#{i + 1}: {r['manoeuvre_name'] or 'Unassigned'} ({r['completion'] or 'Pending'}){tagger_suffix}",
-                    "color": (
-                        "#2ECC71"
-                        if r["completion"] == "complete"
-                        else (
-                            "#E74C3C"
-                            if r["completion"] == "incomplete"
-                            else "#F39C12"
-                        )
-                    ),
+                    "label": hover_lbl,
+                    "color": marker_color,
+                    "symbol": marker_symbol,
+                    "display_text": display_txt,
+                    "is_end_of_wave": is_eow,
                     "category": cat_str,
                     "type": "tag",
                 }
@@ -1019,8 +1138,9 @@ def render_interactive_youtube_player_with_timeline(
 
     component_event = yt_surf_tagger(
         yt_id=yt_id,
+        wave_id=int(wave_id),
         jump_target_sec=float(jump_target_sec),
-        wave_start_sec=float(start_sec),
+        wave_start_sec=float(wave_start_sec),
         wsl_json=json.dumps(wsl_data),
         tag_json=json.dumps(tag_data),
         selected_tag_id=str(selected_tag_id or ""),
@@ -1158,18 +1278,23 @@ if advanced_id_mode:
             w.front_back_side, w.is_counted, w.updated_by, w.updated_at,
             COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
             COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
-            c.competition_id, c.competition_name, c.event_year, c.tour,
+            c.competition_id, c.competition_name, c.competition_location, c.event_year, c.tour,
             r.round_id, r.round_name, r.round_division,
-            h.heat_id, h.heat_number,
+            h.heat_id, h.heat_number, h.heat_date, h.condition_id,
             hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
             s.first_name || ' ' || s.last_name AS surfer_name,
-            ham_meta.bracket_name, ham_meta.heat_label
+            ham_meta.bracket_name, ham_meta.heat_label,
+            ec.observation_hour, ec.wave_height_m, ec.wave_period_s, ec.wave_direction_deg,
+            ec.wind_speed_kmh, ec.wind_direction_deg, ec.surface_pressure_hpa,
+            b.name AS break_name, b.break_type, b.break_handedness
         FROM effective_wave_table w
         JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
         JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
         JOIN public.heat_table h ON hs.heat_id = h.heat_id
         JOIN public.round_table r ON h.round_id = r.round_id
         JOIN public.competition_table c ON r.competition_id = c.competition_id
+        LEFT JOIN public.era5_conditions_table ec ON h.condition_id = ec.condition_id
+        LEFT JOIN public.break_table b ON COALESCE(c.break_id, ec.break_id) = b.break_id
         LEFT JOIN LATERAL (
             SELECT ham.bracket_name, ham.heat_label, ham.video_url, ham.marker_timestamp_sec
             FROM public.heat_analyzer_marker_table ham
@@ -1435,18 +1560,23 @@ else:
                             w.front_back_side, w.is_counted, w.updated_by, w.updated_at,
                             COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
                             COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
-                            c.competition_id, c.competition_name, c.event_year, c.tour,
+                            c.competition_id, c.competition_name, c.competition_location, c.event_year, c.tour,
                             r.round_id, r.round_name, r.round_division,
-                            h.heat_id, h.heat_number,
+                            h.heat_id, h.heat_number, h.heat_date, h.condition_id,
                             hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
                             s.first_name || ' ' || s.last_name AS surfer_name,
-                            ham_meta.bracket_name, ham_meta.heat_label
+                            ham_meta.bracket_name, ham_meta.heat_label,
+                            ec.observation_hour, ec.wave_height_m, ec.wave_period_s, ec.wave_direction_deg,
+                            ec.wind_speed_kmh, ec.wind_direction_deg, ec.surface_pressure_hpa,
+                            b.name AS break_name, b.break_type, b.break_handedness
                         FROM effective_wave_table w
                         JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
                         JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
                         JOIN public.heat_table h ON hs.heat_id = h.heat_id
                         JOIN public.round_table r ON h.round_id = r.round_id
                         JOIN public.competition_table c ON r.competition_id = c.competition_id
+                        LEFT JOIN public.era5_conditions_table ec ON h.condition_id = ec.condition_id
+                        LEFT JOIN public.break_table b ON COALESCE(c.break_id, ec.break_id) = b.break_id
                         LEFT JOIN LATERAL (
                             SELECT ham.bracket_name, ham.heat_label, ham.video_url, ham.marker_timestamp_sec
                             FROM public.heat_analyzer_marker_table ham
@@ -1573,7 +1703,7 @@ if view_mode == "🎯 Notational Tagger":
         "scrub_time" not in st.session_state
         or st.session_state.get("last_wave_id") != selected_wave_id
     ):
-        st.session_state["scrub_time"] = wave_ts
+        st.session_state["scrub_time"] = max(0.0, wave_ts - 1.0)
         st.session_state["last_wave_id"] = selected_wave_id
 
     # Top Description Display
@@ -1608,6 +1738,9 @@ if view_mode == "🎯 Notational Tagger":
         f"**Heat Label:** `{heat_lbl_disp}` *(Round: {current_wave.get('round_name')}, Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
         f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}` &nbsp;|&nbsp; {mode_badge}"
     )
+
+    # Event & Break Conditions Row (from era5_conditions_table & break_table)
+    render_event_conditions_banner(current_wave)
 
     # Header Metrics Bar
     fb_side = (
@@ -1759,12 +1892,14 @@ if view_mode == "🎯 Notational Tagger":
             f"💡 Click **➕ Tag Manoeuvre Here** directly under the video to log the live timestamp as **{ACTIVE_USER}**."
         )
 
+        # Pass wave_ts as fixed wave_start_sec, and scrub_time as jump_target_sec
         player_event = render_interactive_youtube_player_with_timeline(
-            video_url,
-            st.session_state["scrub_time"],
-            tags_df,
-            wsl_markers_df,
-            selected_wave_id,
+            url=video_url,
+            wave_start_sec=wave_ts,
+            jump_target_sec=st.session_state["scrub_time"],
+            tags_df=tags_df,
+            wsl_markers_df=wave_specific_markers_df,
+            wave_id=selected_wave_id,
             selected_tag_id=st.session_state.get("selected_tag_id"),
         )
 
@@ -1795,14 +1930,6 @@ if view_mode == "🎯 Notational Tagger":
                         f"✅ Tagged new manoeuvre at {format_mmss(clicked_ts)} ({clicked_ts:.1f}s) by {ACTIVE_USER}!"
                     )
                     st.rerun()
-
-                elif action == "select_tag":
-                    clicked_tag_id = str(player_event.get("tag_id", ""))
-                    if clicked_tag_id and clicked_tag_id != st.session_state.get("selected_tag_id"):
-                        st.session_state["selected_tag_id"] = clicked_tag_id
-                        if "timestamp" in player_event:
-                            st.session_state["scrub_time"] = float(player_event["timestamp"])
-                        st.rerun()
 
         with st.expander("⏱️ Manual Timestamp Tagging / Fine Scrubbing"):
             c_input, c_btn = st.columns([1.3, 1.7])
@@ -1938,7 +2065,7 @@ if view_mode == "🎯 Notational Tagger":
                             ACTIVE_USER,
                         ),
                     )
-                    st.session_state["scrub_time"] = float(new_ts)
+                    st.session_state["scrub_time"] = max(0.0, float(new_ts) - 1.0)
                     st.toast(f"✅ Wave details updated by {ACTIVE_USER}!")
                     st.rerun()
 
@@ -2013,22 +2140,36 @@ if view_mode == "🎯 Notational Tagger":
                     spec_parts.append(f"Exit: {tr['barrel_exit']}")
 
                 is_sel = str(tr["tag_id"]) == st.session_state.get("selected_tag_id")
+                is_eow = is_end_of_wave_name(tr.get("manoeuvre_name"))
+                prefix_icon = "🟡 " if is_sel else ""
+                order_lbl = (
+                    f"{prefix_icon}❌ End Of Wave #{idx}"
+                    if is_eow
+                    else f"{prefix_icon}Manoeuvre #{idx}"
+                )
+
                 sequence_rows.append(
                     {
-                        "Order": f"🎯 Manoeuvre #{idx}" if is_sel else f"Manoeuvre #{idx}",
+                        "Order": order_lbl,
                         "Timestamp": format_mmss(t_sec),
                         "Time (s)": round(t_sec, 1),
                         "Rel. to Wave (s)": f"{t_sec - wave_ts:+.1f}s",
-                        "Event / Manoeuvre": tr["manoeuvre_name"]
-                        if pd.notna(tr["manoeuvre_name"])
-                        else "⚠️ Unassigned",
+                        "Event / Manoeuvre": (
+                            f"❌ {tr['manoeuvre_name']}"
+                            if is_eow
+                            else (
+                                tr["manoeuvre_name"]
+                                if pd.notna(tr["manoeuvre_name"])
+                                else "⚠️ Unassigned"
+                            )
+                        ),
                         "Category": tr["manoeuvre_category"]
                         if pd.notna(tr["manoeuvre_category"])
                         else "—",
                         "Direction": fb_side,
                         "Score / Completion": tr["completion"]
                         if pd.notna(tr["completion"])
-                        else "Pending",
+                        else ("—" if is_eow else "Pending"),
                         "Location": tr["location"]
                         if pd.notna(tr["location"])
                         else "—",
@@ -2065,8 +2206,13 @@ if view_mode == "🎯 Notational Tagger":
                 )
         else:
             tags_df["display_label"] = [
-                f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
-                f"{row['manoeuvre_name'] or '⚠️ Unassigned'} [{row['completion'] or 'Pending'}] — {row.get('tagged_by') or 'Unknown'}"
+                (
+                    f"❌ Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
+                    f"{row['manoeuvre_name']} — {row.get('tagged_by') or 'Unknown'}"
+                    if is_end_of_wave_name(row.get("manoeuvre_name"))
+                    else f"Tag #{i + 1} | {format_mmss(row['tagged_at_sec'])} ({float(row['tagged_at_sec'] if pd.notna(row['tagged_at_sec']) else 0.0) - float(wave_ts if pd.notna(wave_ts) else 0.0):+.1f}s) | "
+                    f"{row['manoeuvre_name'] or '⚠️ Unassigned'} [{row['completion'] or 'Pending'}] — {row.get('tagged_by') or 'Unknown'}"
+                )
                 for i, (_, row) in enumerate(tags_df.iterrows())
             ]
 
@@ -2110,7 +2256,7 @@ if view_mode == "🎯 Notational Tagger":
                 else "N/A"
             )
             st.caption(
-                f"🟡 **Highlighted in Gold Circle on Timeline** &nbsp;|&nbsp; **Tag UUID:** `{active_tag_id}` &nbsp;|&nbsp; **Last Saved By:** `{active_row.get('tagged_by') or 'Unknown'}` at `{saved_at_str}`"
+                f"🟡 **Highlighted in Yellow Circle on Timeline** &nbsp;|&nbsp; **Tag UUID:** `{active_tag_id}` &nbsp;|&nbsp; **Last Saved By:** `{active_row.get('tagged_by') or 'Unknown'}` at `{saved_at_str}`"
             )
 
             m_types_df = run_query(
