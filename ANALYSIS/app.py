@@ -424,8 +424,8 @@ def render_event_conditions_banner(wave_row):
 def get_active_manoeuvres_cte(reliability_mode: bool):
     """
     Returns (cte_sql, params_tuple) for active manoeuvres.
-- Standard Mode: pulls the most recent version of each tag_id across all users.
-- Reliability Mode: pulls ONLY rows tagged by ACTIVE_USER, taking their most recent version.
+    - Standard Mode: pulls the most recent version of each tag_id across all users.
+    - Reliability Mode: pulls ONLY rows tagged by ACTIVE_USER, taking their most recent version.
     """
     if reliability_mode:
         cte = """
@@ -476,8 +476,8 @@ def get_active_manoeuvres_cte(reliability_mode: bool):
 def get_effective_wave_cte(reliability_mode: bool):
     """
     Returns (cte_sql, params_tuple) for effective wave metadata.
-- Standard Mode: uses the latest edit across all users (from wave_table).
-- Reliability Mode: uses ONLY edits made by ACTIVE_USER in wave_edit_log_table;
+    - Standard Mode: uses the latest edit across all users (from wave_table).
+    - Reliability Mode: uses ONLY edits made by ACTIVE_USER in wave_edit_log_table;
       if ACTIVE_USER has not edited a wave yet, falls back to the initial system baseline
       so another analyst's edits do not leak into Reliability Mode.
     """
@@ -1282,13 +1282,7 @@ if advanced_id_mode:
             COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
             COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
             c.competition_id, c.competition_name, c.competition_location, c.event_year, c.tour,
-            r.round_id,
-            COALESCE(
-                NULLIF(TRIM(wjs_r.wsl_round_name), ''),
-                NULLIF(TRIM(ham_meta.bracket_name), ''),
-                r.round_name
-            ) AS round_name,
-            r.round_division,
+            r.round_id, r.round_name, r.round_division,
             h.heat_id, h.heat_number, h.heat_date, h.condition_id,
             hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
             hs.total_heat_score, hs.place_in_heat,
@@ -1305,14 +1299,6 @@ if advanced_id_mode:
         JOIN public.competition_table c ON r.competition_id = c.competition_id
         LEFT JOIN public.era5_conditions_table ec ON h.condition_id = ec.condition_id
         LEFT JOIN public.break_table b ON COALESCE(c.break_id, ec.break_id) = b.break_id
-        LEFT JOIN LATERAL (
-            SELECT wjs.round_name AS wsl_round_name
-            FROM public.wave_judge_score_table wjs
-            WHERE wjs.round_id = r.round_id
-              AND wjs.round_name IS NOT NULL
-              AND TRIM(wjs.round_name) <> ''
-            LIMIT 1
-        ) wjs_r ON TRUE
         LEFT JOIN LATERAL (
             SELECT ham.bracket_name, ham.heat_label, ham.video_url, ham.marker_timestamp_sec
             FROM public.heat_analyzer_marker_table ham
@@ -1390,33 +1376,8 @@ else:
         round_df = run_query(
             f"""
             WITH {eff_wave_cte}
-            SELECT
-                r.round_id,
-                r.round_name,
-                r.round_division,
-                COALESCE(
-                    NULLIF(TRIM(wjs_r.wsl_round_name), ''),
-                    NULLIF(TRIM(ham_r.bracket_name), ''),
-                    r.round_name
-                ) AS display_round_name
+            SELECT r.round_id, r.round_name, r.round_division
             FROM public.round_table r
-            LEFT JOIN LATERAL (
-                SELECT wjs.round_name AS wsl_round_name
-                FROM public.wave_judge_score_table wjs
-                WHERE wjs.round_id = r.round_id
-                  AND wjs.round_name IS NOT NULL
-                  AND TRIM(wjs.round_name) <> ''
-                LIMIT 1
-            ) wjs_r ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT ham.bracket_name
-                FROM public.heat_table h_sub
-                JOIN public.heat_analyzer_marker_table ham ON ham.heat_id = h_sub.heat_id
-                WHERE h_sub.round_id = r.round_id
-                  AND ham.bracket_name IS NOT NULL
-                  AND TRIM(ham.bracket_name) <> ''
-                LIMIT 1
-            ) ham_r ON TRUE
             WHERE r.competition_id = %s
               AND EXISTS (
                   SELECT 1
@@ -1436,23 +1397,15 @@ else:
             )
             selected_wave_id = None
         else:
-            def _build_round_label(row):
-                disp_name = str(row["display_round_name"]).strip()
-                raw_name = str(row["round_name"]).strip()
-                div_str = (
-                    f" ({row['round_division']})"
-                    if pd.notna(row["round_division"])
-                    and str(row["round_division"]).strip()
-                    else ""
-                )
-                raw_suffix = (
-                    f" [{raw_name}, ID: {row['round_id']}]"
-                    if disp_name.lower() != raw_name.lower()
-                    else f" [Round ID: {row['round_id']}]"
-                )
-                return f"{disp_name}{div_str}{raw_suffix}"
-
-            round_df["label"] = round_df.apply(_build_round_label, axis=1)
+            round_df["label"] = (
+                round_df["round_name"]
+                + round_df["round_division"]
+                .fillna("")
+                .apply(lambda x: f" ({x})" if x else "")
+                + " [Round ID: "
+                + round_df["round_id"].astype(str)
+                + "]"
+            )
             round_id_list = [int(x) for x in round_df["round_id"].tolist()]
             round_id_to_label = dict(
                 zip(round_id_list, round_df["label"].tolist())
@@ -1613,13 +1566,7 @@ else:
                             COALESCE(NULLIF(TRIM(w.video_url), ''), ham_meta.video_url) AS video_url,
                             COALESCE(w.wave_timestamp_sec, ham_meta.marker_timestamp_sec, 120.0) AS wave_timestamp_sec,
                             c.competition_id, c.competition_name, c.competition_location, c.event_year, c.tour,
-                            r.round_id,
-                            COALESCE(
-                                NULLIF(TRIM(wjs_r.wsl_round_name), ''),
-                                NULLIF(TRIM(ham_meta.bracket_name), ''),
-                                r.round_name
-                            ) AS round_name,
-                            r.round_division,
+                            r.round_id, r.round_name, r.round_division,
                             h.heat_id, h.heat_number, h.heat_date, h.condition_id,
                             hs.heat_surfer_id, hs.surfer_id, hs.jersey_colour,
                             hs.total_heat_score, hs.place_in_heat,
@@ -1636,14 +1583,6 @@ else:
                         JOIN public.competition_table c ON r.competition_id = c.competition_id
                         LEFT JOIN public.era5_conditions_table ec ON h.condition_id = ec.condition_id
                         LEFT JOIN public.break_table b ON COALESCE(c.break_id, ec.break_id) = b.break_id
-                        LEFT JOIN LATERAL (
-                            SELECT wjs.round_name AS wsl_round_name
-                            FROM public.wave_judge_score_table wjs
-                            WHERE wjs.round_id = r.round_id
-                              AND wjs.round_name IS NOT NULL
-                              AND TRIM(wjs.round_name) <> ''
-                            LIMIT 1
-                        ) wjs_r ON TRUE
                         LEFT JOIN LATERAL (
                             SELECT ham.bracket_name, ham.heat_label, ham.video_url, ham.marker_timestamp_sec
                             FROM public.heat_analyzer_marker_table ham
@@ -1804,8 +1743,8 @@ if view_mode == "🎯 Notational Tagger":
 
     st.markdown(
         f"### 🏄 **{current_wave.get('competition_name', 'Competition')}**  \n"
-        f"**Round / Bracket:** `{current_wave.get('round_name', bracket_disp)}` &nbsp;|&nbsp; "
-        f"**Heat Label:** `{heat_lbl_disp}` *(Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
+        f"**Bracket:** `{bracket_disp}` &nbsp;|&nbsp; "
+        f"**Heat Label:** `{heat_lbl_disp}` *(Round: {current_wave.get('round_name')}, Heat #{current_wave.get('heat_number')})* &nbsp;|&nbsp; "
         f"**Surfer:** `{current_wave.get('surfer_name', 'N/A')}{jersey_disp}` &nbsp;|&nbsp; {mode_badge}"
     )
 
@@ -2600,29 +2539,6 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             FROM public.wave_judge_score_table
             WHERE wave_id IS NOT NULL
             GROUP BY wave_id
-        ),
-        round_names_lookup AS (
-            SELECT
-                r_sub.round_id,
-                COALESCE(
-                    (
-                        SELECT NULLIF(TRIM(wjs.round_name), '')
-                        FROM public.wave_judge_score_table wjs
-                        WHERE wjs.round_id = r_sub.round_id
-                          AND NULLIF(TRIM(wjs.round_name), '') IS NOT NULL
-                        LIMIT 1
-                    ),
-                    (
-                        SELECT NULLIF(TRIM(ham.bracket_name), '')
-                        FROM public.heat_table h_sub
-                        JOIN public.heat_analyzer_marker_table ham ON ham.heat_id = h_sub.heat_id
-                        WHERE h_sub.round_id = r_sub.round_id
-                          AND NULLIF(TRIM(ham.bracket_name), '') IS NOT NULL
-                        LIMIT 1
-                    ),
-                    r_sub.round_name
-                ) AS resolved_round_name
-            FROM public.round_table r_sub
         )
         SELECT
             c.competition_id,
@@ -2630,7 +2546,7 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
             c.event_year,
             c.tour,
             r.round_id,
-            rnl.resolved_round_name AS round_name,
+            r.round_name,
             r.round_order,
             h.heat_id,
             h.heat_number,
@@ -2665,14 +2581,13 @@ elif view_mode == "📈 Notation Coverage & Wave Tracker":
         JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
         JOIN public.heat_table h ON hs.heat_id = h.heat_id
         JOIN public.round_table r ON h.round_id = r.round_id
-        JOIN round_names_lookup rnl ON rnl.round_id = r.round_id
         JOIN public.competition_table c ON r.competition_id = c.competition_id
         LEFT JOIN active_manoeuvres v ON v.wave_id = w.wave_id
         LEFT JOIN judge_pivoted jp ON jp.wave_id = w.wave_id
         WHERE 1=1 {wave_filter_sql}
         GROUP BY
             c.competition_id, c.competition_name, c.event_year, c.tour,
-            r.round_id, rnl.resolved_round_name, r.round_order,
+            r.round_id, r.round_name, r.round_order,
             h.heat_id, h.heat_number, hs.heat_surfer_id,
             s.surfer_id, s.first_name, s.last_name, hs.jersey_colour,
             hs.total_heat_score,
@@ -3006,41 +2921,13 @@ elif view_mode == "📊 Audit Log & Export":
     )
 
     man_cte, man_params = get_active_manoeuvres_cte(reliability_mode)
-    round_lookup_cte = """
-        round_names_lookup AS (
-            SELECT
-                r_sub.round_id,
-                COALESCE(
-                    (
-                        SELECT NULLIF(TRIM(wjs.round_name), '')
-                        FROM public.wave_judge_score_table wjs
-                        WHERE wjs.round_id = r_sub.round_id
-                          AND NULLIF(TRIM(wjs.round_name), '') IS NOT NULL
-                        LIMIT 1
-                    ),
-                    (
-                        SELECT NULLIF(TRIM(ham.bracket_name), '')
-                        FROM public.heat_table h_sub
-                        JOIN public.heat_analyzer_marker_table ham ON ham.heat_id = h_sub.heat_id
-                        WHERE h_sub.round_id = r_sub.round_id
-                          AND NULLIF(TRIM(ham.bracket_name), '') IS NOT NULL
-                        LIMIT 1
-                    ),
-                    r_sub.round_name
-                ) AS resolved_round_name
-            FROM public.round_table r_sub
-        )
-    """
 
     with tab1:
         active_all_df = run_query(
             f"""
             WITH {eff_wave_cte},
-            {man_cte},
-            {round_lookup_cte}
-            SELECT c.competition_name,
-                   rnl.resolved_round_name AS round_name,
-                   h.heat_number,
+            {man_cte}
+            SELECT c.competition_name, r.round_name, h.heat_number,
                    s.first_name || ' ' || s.last_name AS surfer,
                    w.wave_id, w.wave_number, w.score AS wave_score,
                    hs.total_heat_score,
@@ -3055,7 +2942,6 @@ elif view_mode == "📊 Audit Log & Export":
             JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
             JOIN public.heat_table h ON hs.heat_id = h.heat_id
             JOIN public.round_table r ON h.round_id = r.round_id
-            JOIN round_names_lookup rnl ON rnl.round_id = r.round_id
             JOIN public.competition_table c ON r.competition_id = c.competition_id
             ORDER BY v.saved_at DESC;
         """,
@@ -3079,12 +2965,9 @@ elif view_mode == "📊 Audit Log & Export":
 
     with tab3:
         wave_audit_df = run_query(
-            f"""
-            WITH {round_lookup_cte}
+            """
             SELECT wel.wave_edit_id, wel.wave_id,
-                   c.competition_name,
-                   rnl.resolved_round_name AS round_name,
-                   h.heat_number,
+                   c.competition_name, r.round_name, h.heat_number,
                    s.first_name || ' ' || s.last_name AS surfer,
                    w.wave_number, w.score AS wave_score,
                    wel.front_back_side, wel.priority_status,
@@ -3096,7 +2979,6 @@ elif view_mode == "📊 Audit Log & Export":
             JOIN public.surfer_table s ON hs.surfer_id = s.surfer_id
             JOIN public.heat_table h ON hs.heat_id = h.heat_id
             JOIN public.round_table r ON h.round_id = r.round_id
-            JOIN round_names_lookup rnl ON rnl.round_id = r.round_id
             JOIN public.competition_table c ON r.competition_id = c.competition_id
             ORDER BY wel.updated_at DESC, wel.wave_edit_id DESC;
         """
