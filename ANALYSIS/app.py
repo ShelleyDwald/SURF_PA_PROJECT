@@ -422,18 +422,14 @@ def render_event_conditions_banner(wave_row):
 # RELIABILITY MODE SQL CTE BUILDERS
 # -------------------------------------------------------------
 def get_active_manoeuvres_cte(reliability_mode: bool):
-    """
-    Returns (cte_sql, params_tuple) for active manoeuvres.
-    - Standard Mode: pulls the most recent version of each tag_id across all users.
-    - Reliability Mode: pulls ONLY rows tagged by ACTIVE_USER, taking their most recent version.
-    """
     if reliability_mode:
         cte = """
         active_manoeuvres AS (
             SELECT
                 manoeuvre_id, wave_id, tag_id, tagged_at_sec, manoeuvre_type_id,
                 manoeuvre_name, manoeuvre_category, completion, location,
-                aerial_grab, aerial_landing, barrel_exit, tagged_by, saved_at
+                aerial_grab, aerial_landing, barrel_exit, free_text_notes,
+                tagged_by, saved_at
             FROM (
                 SELECT DISTINCT ON (m.tag_id)
                     m.manoeuvre_id,
@@ -448,6 +444,7 @@ def get_active_manoeuvres_cte(reliability_mode: bool):
                     m.aerial_grab,
                     m.aerial_landing,
                     m.barrel_exit,
+                    m.free_text_notes,
                     m.tagged_by,
                     m.saved_at,
                     m.is_deleted
@@ -466,7 +463,8 @@ def get_active_manoeuvres_cte(reliability_mode: bool):
             SELECT
                 manoeuvre_id, wave_id, tag_id, tagged_at_sec, manoeuvre_type_id,
                 manoeuvre_name, manoeuvre_category, completion, location,
-                aerial_grab, aerial_landing, barrel_exit, tagged_by, saved_at
+                aerial_grab, aerial_landing, barrel_exit, free_text_notes,
+                tagged_by, saved_at
             FROM public.vw_active_wave_manoeuvres
         )
         """
@@ -476,8 +474,8 @@ def get_active_manoeuvres_cte(reliability_mode: bool):
 def get_effective_wave_cte(reliability_mode: bool):
     """
     Returns (cte_sql, params_tuple) for effective wave metadata.
-    - Standard Mode: uses the latest edit across all users (from wave_table).
-    - Reliability Mode: uses ONLY edits made by ACTIVE_USER in wave_edit_log_table;
+- Standard Mode: uses the latest edit across all users (from wave_table).
+- Reliability Mode: uses ONLY edits made by ACTIVE_USER in wave_edit_log_table;
       if ACTIVE_USER has not edited a wave yet, falls back to the initial system baseline
       so another analyst's edits do not leak into Reliability Mode.
     """
@@ -1833,15 +1831,16 @@ if view_mode == "🎯 Notational Tagger":
     man_cte, man_params = get_active_manoeuvres_cte(reliability_mode)
     tags_df = run_query(
         f"""
-        WITH {man_cte}
-        SELECT 
-            manoeuvre_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
-            manoeuvre_name, manoeuvre_category, completion, location, 
-            aerial_grab, aerial_landing, barrel_exit, tagged_by, saved_at
-        FROM active_manoeuvres
-        WHERE wave_id = %s
-        ORDER BY tagged_at_sec ASC;
-    """,
+            WITH {man_cte}
+            SELECT 
+                manoeuvre_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
+                manoeuvre_name, manoeuvre_category, completion, location, 
+                aerial_grab, aerial_landing, barrel_exit, free_text_notes,
+                tagged_by, saved_at
+            FROM active_manoeuvres
+            WHERE wave_id = %s
+            ORDER BY tagged_at_sec ASC;
+        """,
         man_params + (int(selected_wave_id),),
     )
 
@@ -2124,6 +2123,7 @@ if view_mode == "🎯 Notational Tagger":
                         "Specifics (Air / Barrel)": f"Bracket: {mr['bracket_name']}"
                         if pd.notna(mr.get("bracket_name"))
                         else "—",
+                        "Notes": "—",
                         "Tagged By": "WSL Official",
                     }
                 )
@@ -2142,6 +2142,7 @@ if view_mode == "🎯 Notational Tagger":
                     else "—",
                     "Location": heat_lbl_disp,
                     "Specifics (Air / Barrel)": f"Bracket: {bracket_disp}",
+                    "Notes": "—",
                     "Tagged By": current_wave.get("updated_by") or "System",
                 }
             )
@@ -2207,6 +2208,12 @@ if view_mode == "🎯 Notational Tagger":
                         "Specifics (Air / Barrel)": " | ".join(spec_parts)
                         if spec_parts
                         else "—",
+                        "Notes": (
+                            str(tr["free_text_notes"]).strip()
+                            if pd.notna(tr.get("free_text_notes"))
+                            and str(tr["free_text_notes"]).strip()
+                            else "—"
+                        ),
                         "Tagged By": tr["tagged_by"]
                         if pd.notna(tr.get("tagged_by"))
                         else "—",
@@ -2429,6 +2436,20 @@ if view_mode == "🎯 Notational Tagger":
                         else 0,
                     )
 
+                st.markdown("##### 📝 Notes")
+                existing_notes = (
+                    str(active_row["free_text_notes"])
+                    if pd.notna(active_row.get("free_text_notes"))
+                    else ""
+                )
+                free_text_notes = st.text_area(
+                    "Free Text Notes",
+                    value=existing_notes,
+                    placeholder="Add observations, judging notes, or technique details for this manoeuvre...",
+                    height=100,
+                    key=f"free_text_notes_{active_tag_id}_{active_row['manoeuvre_id']}",
+                )
+
                 btn_save, btn_delete = st.columns([2, 1])
                 with btn_save:
                     save_clicked = st.form_submit_button(
@@ -2454,14 +2475,20 @@ if view_mode == "🎯 Notational Tagger":
                             fetch_one=True,
                         )
 
+                    clean_notes = (
+                        free_text_notes.strip()
+                        if free_text_notes and free_text_notes.strip()
+                        else None
+                    )
+
                     execute_commit(
                         """
                         INSERT INTO public.manoeuvre_table (
                             wave_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
-                            completion, location, aerial_grab, aerial_landing, barrel_exit, 
-                            tagged_by, saved_at, is_deleted
+                            completion, location, aerial_grab, aerial_landing, barrel_exit,
+                            free_text_notes, tagged_by, saved_at, is_deleted
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), FALSE);
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), FALSE);
                     """,
                         (
                             int(selected_wave_id),
@@ -2473,6 +2500,7 @@ if view_mode == "🎯 Notational Tagger":
                             aerial_grab or None,
                             aerial_landing or None,
                             barrel_exit or None,
+                            clean_notes,
                             ACTIVE_USER,
                         ),
                     )
@@ -2482,14 +2510,19 @@ if view_mode == "🎯 Notational Tagger":
                     st.rerun()
 
                 if delete_clicked:
+                    existing_notes_db = (
+                        str(active_row["free_text_notes"])
+                        if pd.notna(active_row.get("free_text_notes"))
+                        else None
+                    )
                     execute_commit(
                         """
                         INSERT INTO public.manoeuvre_table (
                             wave_id, tag_id, tagged_at_sec, manoeuvre_type_id, 
-                            completion, location, aerial_grab, aerial_landing, barrel_exit, 
-                            tagged_by, saved_at, is_deleted
+                            completion, location, aerial_grab, aerial_landing, barrel_exit,
+                            free_text_notes, tagged_by, saved_at, is_deleted
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE);
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), TRUE);
                     """,
                         (
                             int(selected_wave_id),
@@ -2503,6 +2536,7 @@ if view_mode == "🎯 Notational Tagger":
                             active_row["aerial_grab"],
                             active_row["aerial_landing"],
                             active_row["barrel_exit"],
+                            existing_notes_db,
                             ACTIVE_USER,
                         ),
                     )
@@ -2935,7 +2969,7 @@ elif view_mode == "📊 Audit Log & Export":
                    w.updated_by AS wave_updated_by, w.updated_at AS wave_updated_at,
                    v.tag_id, v.tagged_at_sec, v.manoeuvre_name, v.manoeuvre_category,
                    v.completion, v.location, v.aerial_grab, v.aerial_landing,
-                   v.barrel_exit, v.tagged_by, v.saved_at
+                   v.barrel_exit, v.free_text_notes, v.tagged_by, v.saved_at
             FROM active_manoeuvres v
             JOIN effective_wave_table w ON v.wave_id = w.wave_id
             JOIN public.heat_surfer_table hs ON w.heat_surfer_id = hs.heat_surfer_id
@@ -2955,7 +2989,7 @@ elif view_mode == "📊 Audit Log & Export":
             SELECT m.manoeuvre_id, m.wave_id, m.tag_id, m.tagged_at_sec,
                    mt.name AS manoeuvre_name, mt.category,
                    m.completion, m.location, m.aerial_grab, m.aerial_landing, m.barrel_exit,
-                   m.tagged_by, m.is_deleted, m.saved_at
+                   m.free_text_notes, m.tagged_by, m.is_deleted, m.saved_at
             FROM public.manoeuvre_table m
             LEFT JOIN public.manoeuvre_type_table mt ON m.manoeuvre_type_id = mt.manoeuvre_type_id
             ORDER BY m.saved_at DESC;
